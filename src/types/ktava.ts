@@ -1,0 +1,295 @@
+export type AppTheme = 'escuro' | 'noite' | 'claro' | 'creme';
+
+export type PageAppearance = 'original' | 'creme' | 'escura' | 'noite';
+
+export type CoverSize = 'pequena' | 'media' | 'grande';
+
+export type UiDensity = 'compacta' | 'confortavel';
+
+export type AnimationIntensity = 'normal' | 'reduzida' | 'desativada';
+
+export type SectionLayout = 'grade' | 'lista' | 'carrossel';
+
+export type SectionSortBy = 'recent' | 'title' | 'frequent' | 'added' | 'progress';
+
+export type SectionKind =
+  | 'continue_reading'
+  | 'recent_reads'
+  | 'favorites'
+  | 'frequent_reads'
+  | 'recently_added'
+  | 'collections_overview'
+  | 'all_books'
+  | 'collection';
+
+export type ReaderViewMode = 'continuous' | 'single';
+
+export type ZoomMode = 'custom' | 'fit-width' | 'fit-page';
+
+export type ReaderToolbarItemId =
+  | 'pageNav'
+  | 'viewMode'
+  | 'zoom'
+  | 'rotate'
+  | 'pageAppearance'
+  | 'annotate'
+  | 'fullscreen';
+
+export type PdfStorageMode = 'fs-handle' | 'opfs' | 'idb';
+
+export type MarginPattern = 'liso' | 'pautado' | 'pontilhado' | 'quadriculado';
+
+export type AnnotationZone = 'left' | 'page' | 'right';
+
+export type DrawingTool =
+  | 'pen'
+  | 'highlighter'
+  | 'eraser-stroke'
+  | 'eraser-area'
+  | 'lasso'
+  | 'line'
+  | 'rect'
+  | 'ellipse'
+  | 'pan';
+
+export type PressureCurveMode = 'suave' | 'linear' | 'firme';
+
+export type PenBarrelAction = 'radial' | 'eraser' | 'pan';
+
+export type AutoSaveInterval = 'instant' | '5m' | '10m' | '15m';
+
+export type DrawingCursorStyle =
+  | 'dot'
+  | 'dot-ring'
+  | 'crosshair'
+  | 'dot-crosshair'
+  | 'x-mark'
+  | 'ring';
+
+export type DrawingCursorColorMode = 'auto' | 'accent' | 'custom';
+
+export interface DrawingCursorSettings {
+  style: DrawingCursorStyle;
+  size: number; // 8..44 px
+  thickness: number; // 1..4 px
+  colorMode: DrawingCursorColorMode;
+  customColor: string;
+}
+
+export interface PenPreset {
+  id: string;
+  label: string;
+  color: string; // 'auto' adapta ao fundo da página/margem
+  width: number; // espessura base em px (a escala 1.0)
+}
+
+export interface AnnotationShortcuts {
+  pen: string;
+  highlighter: string;
+  eraser: string;
+  lasso: string;
+  pan: string;
+  line: string;
+  rect: string;
+  ellipse: string;
+}
+
+export interface PenAndMarginSettings {
+  defaultMarginPattern: MarginPattern;
+  defaultMarginBackgroundColor: string; // 'theme' | 'page' | '#rrggbb'
+  defaultLeftMarginRatio: number;
+  defaultRightMarginRatio: number;
+  penPresets: [PenPreset, PenPreset, PenPreset];
+  activePresetIndex: 0 | 1 | 2;
+  highlighterColor: string;
+  highlighterWidth: number;
+  eraserRadius: number;
+  pressureCurve: PressureCurveMode;
+  smoothing: number; // 0..1
+  useTilt: boolean;
+  palmRejection: boolean;
+  barrelAction: PenBarrelAction;
+  autoSaveInterval: AutoSaveInterval;
+  cursor: DrawingCursorSettings;
+  shortcuts: AnnotationShortcuts;
+}
+
+export interface HomeSectionConfig {
+  id: string;
+  kind: SectionKind;
+  title: string;
+  visible: boolean;
+  layout: SectionLayout;
+  limit: number;
+  sortBy: SectionSortBy;
+  collectionId?: string;
+}
+
+export interface HomeCardVisibility {
+  showTitle: boolean;
+  showProgress: boolean;
+  showLastRead: boolean;
+}
+
+export interface PageAppearanceConfig {
+  mode: PageAppearance;
+  preserveImagesInDark: boolean;
+  brightness: number; // 50..150 (%)
+  contrast: number;   // 50..150 (%)
+}
+
+export interface AppSettings {
+  id: 'app';
+  theme: AppTheme;
+  followSystemTheme: boolean;
+  systemLightTheme: 'claro' | 'creme';
+  systemDarkTheme: 'escuro' | 'noite';
+  accentColor: string;
+  coverSize: CoverSize;
+  density: UiDensity;
+  animationIntensity: AnimationIntensity;
+  pageAppearance: PageAppearanceConfig;
+  toolbarItems: ReaderToolbarItemId[];
+  homeSections: HomeSectionConfig[];
+  homeCardVisibility: HomeCardVisibility;
+  penAndMargin: PenAndMarginSettings;
+}
+
+export interface CollectionRecord {
+  id: string;
+  name: string;
+  createdAt: number;
+}
+
+export interface BookReadingState {
+  currentPage: number;
+  scrollTopRatio: number;
+  zoom: number;
+  zoomMode: ZoomMode;
+  rotation: 0 | 90 | 180 | 270;
+  viewMode: ReaderViewMode;
+  annotationMode?: boolean;
+  leftMarginRatio?: number;
+  rightMarginRatio?: number;
+  marginPattern?: MarginPattern;
+  marginBackgroundColor?: string;
+  pageAppearanceOverride?: PageAppearanceConfig;
+}
+
+export interface BookRecord {
+  contentHash: string;
+  title: string;
+  fileName: string;
+  fileSize: number;
+  pageCount: number;
+  coverDataUrl: string | null;
+  coverPage: number;
+  isFavorite: boolean;
+  isPinned: boolean;
+  collectionIds: string[];
+  addedAt: number;
+  lastReadAt: number | null;
+  openCount: number;
+  storageMode: PdfStorageMode;
+  readingState: BookReadingState;
+}
+
+// ============================================================================
+// Modelo de Anotações por Página ([contentHash, pageNumber]) e Ligações
+// ============================================================================
+
+export interface NormalizedPoint {
+  x: number; // Relativo à zona (0..1, podendo exceder levemente ao cruzar bordas)
+  y: number; // 0..1 relativo à altura da página
+  pressure?: number;
+  tiltX?: number;
+  tiltY?: number;
+}
+
+export type StrokeToolKind =
+  | 'pen'
+  | 'highlighter'
+  | 'line'
+  | 'rect'
+  | 'ellipse';
+
+export interface StrokeRecord {
+  id: string;
+  zone: AnnotationZone;
+  tool: StrokeToolKind;
+  color: string; // 'auto' adapta ao fundo sem alterar o valor salvo
+  baseWidth: number;
+  points: NormalizedPoint[];
+  createdAt: number;
+}
+
+// Estruturas já tipadas para blocos, recortes e ligações (Etapas 3 e 4)
+export interface BlockRecord {
+  id: string;
+  kind: 'text' | 'image' | 'clip';
+  zone: AnnotationZone;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  text?: string;
+  fontSize?: number;
+  assetId?: string;
+  sourceOrigin?: {
+    contentHash: string;
+    pageNumber: number;
+    rect?: { x: number; y: number; width: number; height: number };
+    excerptText?: string;
+  };
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface PdfAnchorRecord {
+  id: string;
+  pageNumber: number;
+  rects: Array<{ x: number; y: number; width: number; height: number }>;
+  excerpt?: string;
+  createdAt: number;
+}
+
+export interface PageAnnotationRecord {
+  contentHash: string;
+  pageNumber: number;
+  strokes: StrokeRecord[];
+  blocks: BlockRecord[];
+  pdfAnchors: PdfAnchorRecord[];
+  updatedAt: number;
+}
+
+export interface LinkEndpoint {
+  bookHash: string;
+  pageNumber: number;
+  itemType: 'block' | 'pdf-anchor';
+  itemId: string;
+}
+
+export interface LinkRecord {
+  id: string;
+  from: LinkEndpoint;
+  to: LinkEndpoint;
+  color?: string;
+  label?: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface PageNumberOffsetRule {
+  id: string;
+  pdfStartPage: number;
+  printedStartNumber: number;
+  prefix?: string;
+}
+
+export interface SearchIndexPageRecord {
+  contentHash: string;
+  pageNumber: number;
+  normalizedText: string;
+  rawText: string;
+  isRtl: boolean;
+}

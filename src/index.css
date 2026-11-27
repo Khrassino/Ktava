@@ -1,0 +1,99 @@
+@import "tailwindcss";
+@import "@fontsource/bricolage-grotesque/600.css";
+@import "@fontsource/bricolage-grotesque/700.css";
+@import "@fontsource/dm-sans/400.css";
+@import "@fontsource/dm-sans/500.css";
+@import "@fontsource/dm-sans/600.css";
+@import "@fontsource/jetbrains-mono/400.css";
+@import "@fontsource/jetbrains-mono/500.css";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  --kt-bg: #161618;
+  --kt-surface: #1e1e22;
+  --kt-surface-elevated: #27272c;
+  --kt-border: #323239;
+  --kt-text: #ececf0;
+  --kt-text-muted: #9a9aa6;
+  --kt-accent: #c47f2c;
+  --kt-accent-contrast: #ffffff;
+  --kt-cover-min-px: 170px;
+  --kt-list-thumb-px: 56px;
+  --kt-anim-ms: 200ms;
+  --kt-section-gap: 2.25rem;
+  --kt-grid-gap: 1.125rem;
+  --kt-card-padding: 0.875rem;
+  --kt-font-display: "Bricolage Grotesque", system-ui, -apple-system, sans-serif;
+  --kt-font-body: "DM Sans", system-ui, -apple-system, sans-serif;
+  --kt-font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --kt-anim-ms: 0ms !important;
+  }
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  background-color: var(--kt-bg);
+  color: var(--kt-text);
+  font-family: var(--kt-font-body);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+.font-display {
+  font-family: var(--kt-font-display);
+}
+
+.font-mono-tabular {
+  font-family: var(--kt-font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.kt-transition {
+  transition-property: transform, opacity;
+  transition-duration: var(--kt-anim-ms);
+  transition-timing-function: cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+[data-animations="desativada"] *,
+[data-animations="desativada"] *::before,
+[data-animations="desativada"] *::after {
+  transition-duration: 0ms !important;
+  animation-duration: 0ms !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0ms !important;
+    animation-duration: 0ms !important;
+  }
+}
+
+/* Customização sutil da barra de rolagem combinando com o tema ativo */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--kt-border);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--kt-text-muted);
+}
