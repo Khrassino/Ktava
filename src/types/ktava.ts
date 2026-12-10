@@ -50,6 +50,8 @@ export type DrawingTool =
   | 'line'
   | 'rect'
   | 'ellipse'
+  | 'text'
+  | 'clip'
   | 'pan';
 
 export type PressureCurveMode = 'suave' | 'linear' | 'firme';
@@ -92,6 +94,8 @@ export interface AnnotationShortcuts {
   line: string;
   rect: string;
   ellipse: string;
+  text: string;
+  clip: string;
 }
 
 export interface PenAndMarginSettings {
@@ -138,6 +142,12 @@ export interface PageAppearanceConfig {
   contrast: number;   // 50..150 (%)
 }
 
+export interface SplitScreenSettings {
+  enabled: boolean;
+  secondaryBookHash: string | null;
+  splitRatio: number; // 0.25..0.75
+}
+
 export interface AppSettings {
   id: 'app';
   theme: AppTheme;
@@ -153,6 +163,7 @@ export interface AppSettings {
   homeSections: HomeSectionConfig[];
   homeCardVisibility: HomeCardVisibility;
   penAndMargin: PenAndMarginSettings;
+  splitScreen?: SplitScreenSettings;
 }
 
 export interface CollectionRecord {
@@ -253,6 +264,15 @@ export interface PdfAnchorRecord {
   createdAt: number;
 }
 
+export interface AssetRecord {
+  id: string;
+  mimeType: string;
+  blob: Blob;
+  width: number;
+  height: number;
+  createdAt: number;
+}
+
 export interface PageAnnotationRecord {
   contentHash: string;
   pageNumber: number;
@@ -292,4 +312,67 @@ export interface SearchIndexPageRecord {
   normalizedText: string;
   rawText: string;
   isRtl: boolean;
+}
+
+export type PaneRole = 'study' | 'reference';
+
+export type StudyPaneSide = 'left' | 'right';
+
+export interface ReaderTabState {
+  id: string;
+  bookHash: string;
+  addedAt: number;
+}
+
+export interface ReferenceHistoryEntry {
+  tabId: string;
+  bookHash: string;
+  readingState: BookReadingState;
+  savedAt: number;
+}
+
+export interface WorkspaceSessionState {
+  version: 1;
+  view: 'home' | 'reader';
+  tabs: ReaderTabState[];
+  studyTabId: string | null;
+  referenceTabId: string | null;
+  studyPaneSide: StudyPaneSide;
+  splitRatio: number;
+  referenceAnnotationsVisible: boolean;
+  tabReadingStates: Record<string, BookReadingState>;
+  referenceHistory: ReferenceHistoryEntry[];
+  updatedAt: number;
+}
+
+export type DiagnosticEventKind =
+  | 'error'
+  | 'unhandledrejection'
+  | 'react-error-boundary'
+  | 'unexpected-reload'
+  | 'sw-controller-change'
+  | 'pdf-load-error'
+  | 'storage-error'
+  | 'session-recovery';
+
+export interface DiagnosticEntry {
+  id: string;
+  timestamp: number;
+  kind: DiagnosticEventKind;
+  message: string;
+  stack?: string;
+  context?: Record<string, string | number | boolean>;
+}
+
+export type LinkPickTargetKind = 'excerpt' | 'region' | 'page' | 'block';
+
+export interface LinkCreationSession {
+  sourceEndpoint: LinkEndpoint;
+  sourceBookTitle: string;
+  sourcePreview?: string;
+  targetBookHash: string | null;
+  targetTabId: string | null;
+  pickMode: LinkPickTargetKind;
+  candidateTarget: LinkEndpoint | null;
+  candidatePreview?: string;
 }

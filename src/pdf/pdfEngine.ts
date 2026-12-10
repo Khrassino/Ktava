@@ -2,6 +2,7 @@ import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import type { PDFDocumentProxy, PDFPageProxy, RenderTask } from 'pdfjs-dist';
 import { computePageCanvasFilter } from '../core/themes';
+import { rotateNormalizedPoint } from '../core/annotations';
 import { isPixelDataBlank } from '../core/hash';
 import type { PageAppearanceConfig } from '../types/ktava';
 
@@ -9,16 +10,35 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
 export type PdfDocument = PDFDocumentProxy;
 
-export async function openPdfDocument(buffer: ArrayBuffer): Promise<PDFDocumentProxy> {
-  const copy = new Uint8Array(buffer.slice(0));
+export async function openPdfDocument(
+  buffer: ArrayBuffer,
+  signal?: AbortSignal,
+): Promise<PDFDocumentProxy> {
+  const bytes = new Uint8Array(buffer);
   const loadingTask = pdfjsLib.getDocument({
-    data: copy,
+    data: bytes,
     cMapUrl: '/pdfjs/cmaps/',
     cMapPacked: true,
     standardFontDataUrl: '/pdfjs/standard_fonts/',
     useSystemFonts: true,
   });
-  return await loadingTask.promise;
+  const onAbort = () => {
+    try {
+      void loadingTask.destroy();
+    } catch {
+      // Cancelamento seguro
+    }
+  };
+  if (signal?.aborted) {
+    onAbort();
+    throw new Error('Carregamento do PDF cancelado.');
+  }
+  signal?.addEventListener('abort', onAbort, { once: true });
+  try {
+    return await loadingTask.promise;
+  } finally {
+    signal?.removeEventListener('abort', onAbort);
+  }
 }
 
 export async function destroyPdfDocument(pdf: PDFDocumentProxy): Promise<void> {
@@ -188,6 +208,18 @@ export async function renderPdfPageToCanvas(params: {
       return;
     }
 
+    if (!needsDarkImagePreservation) {
+      const targetCtx = targetCanvas.getContext('2d', { alpha: false });
+      if (!targetCtx) return;
+      targetCanvas.width = widthPx;
+      targetCanvas.height = heightPx;
+      targetCtx.save();
+      targetCtx.filter = filterStr;
+      targetCtx.drawImage(scratchCanvas, 0, 0);
+      targetCtx.restore();
+      return;
+    }
+
     const filteredCanvas = document.createElement('canvas');
     filteredCanvas.width = widthPx;
     filteredCanvas.height = heightPx;
@@ -199,39 +231,37 @@ export async function renderPdfPageToCanvas(params: {
     filteredCtx.drawImage(scratchCanvas, 0, 0);
     filteredCtx.restore();
 
-    if (needsDarkImagePreservation) {
-      const imageBoxes = await extractEmbeddedImageBoxes(
-        page,
-        renderViewport.transform,
-        widthPx,
-        heightPx,
+    const imageBoxes = await extractEmbeddedImageBoxes(
+      page,
+      renderViewport.transform,
+      widthPx,
+      heightPx,
+    );
+    if (signal?.aborted) {
+      filteredCanvas.width = 0;
+      filteredCanvas.height = 0;
+      return;
+    }
+    for (const box of imageBoxes) {
+      const b = Math.max(50, Math.min(150, appearance.brightness)) / 100;
+      const c = Math.max(50, Math.min(150, appearance.contrast)) / 100;
+      filteredCtx.save();
+      filteredCtx.filter =
+        b === 1 && c === 1
+          ? 'none'
+          : `brightness(${b.toFixed(3)}) contrast(${c.toFixed(3)})`;
+      filteredCtx.drawImage(
+        scratchCanvas,
+        box.x,
+        box.y,
+        box.width,
+        box.height,
+        box.x,
+        box.y,
+        box.width,
+        box.height,
       );
-      if (signal?.aborted) {
-        filteredCanvas.width = 0;
-        filteredCanvas.height = 0;
-        return;
-      }
-      for (const box of imageBoxes) {
-        const b = Math.max(50, Math.min(150, appearance.brightness)) / 100;
-        const c = Math.max(50, Math.min(150, appearance.contrast)) / 100;
-        filteredCtx.save();
-        filteredCtx.filter =
-          b === 1 && c === 1
-            ? 'none'
-            : `brightness(${b.toFixed(3)}) contrast(${c.toFixed(3)})`;
-        filteredCtx.drawImage(
-          scratchCanvas,
-          box.x,
-          box.y,
-          box.width,
-          box.height,
-          box.x,
-          box.y,
-          box.width,
-          box.height,
-        );
-        filteredCtx.restore();
-      }
+      filteredCtx.restore();
     }
 
     if (signal?.aborted) {
@@ -253,6 +283,11 @@ export async function renderPdfPageToCanvas(params: {
     scratchCanvas.width = 0;
     scratchCanvas.height = 0;
     signal?.removeEventListener('abort', onAbort);
+    try {
+      page.cleanup();
+    } catch {
+      // Limpeza opcional
+    }
   }
 }
 
@@ -262,28 +297,38 @@ export async function renderThumbnailDataUrl(
   targetWidth = 360,
 ): Promise<{ dataUrl: string; isBlank: boolean }> {
   const page = await pdf.getPage(pageNumber);
-  const baseViewport = page.getViewport({ scale: 1 });
-  const scale = targetWidth / Math.max(1, baseViewport.width);
-  const viewport = page.getViewport({ scale });
-
   const canvas = document.createElement('canvas');
-  canvas.width = Math.max(1, Math.floor(viewport.width));
-  canvas.height = Math.max(1, Math.floor(viewport.height));
-  const ctx = canvas.getContext('2d', { alpha: false, willReadFrequently: true });
-  if (!ctx) {
-    return { dataUrl: '', isBlank: true };
+  try {
+    const baseViewport = page.getViewport({ scale: 1 });
+    const scale = targetWidth / Math.max(1, baseViewport.width);
+    const viewport = page.getViewport({ scale });
+
+    canvas.width = Math.max(1, Math.floor(viewport.width));
+    canvas.height = Math.max(1, Math.floor(viewport.height));
+    const ctx = canvas.getContext('2d', {
+      alpha: false,
+      willReadFrequently: true,
+    });
+    if (!ctx) {
+      return { dataUrl: '', isBlank: true };
+    }
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    await page.render({ canvas, canvasContext: ctx, viewport }).promise;
+    const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+    const blank = isPixelDataBlank(imgData.data);
+    const dataUrl = canvas.toDataURL('image/webp', 0.84);
+    return { dataUrl, isBlank: blank };
+  } finally {
+    canvas.width = 0;
+    canvas.height = 0;
+    try {
+      page.cleanup();
+    } catch {
+      // Limpeza opcional
+    }
   }
-  ctx.fillStyle = '#FFFFFF';
-  ctx.fillRect(0, 0, canvas.width, canvas.height);
-
-  await page.render({ canvas, canvasContext: ctx, viewport }).promise;
-  const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-  const blank = isPixelDataBlank(imgData.data);
-  const dataUrl = canvas.toDataURL('image/webp', 0.84);
-
-  canvas.width = 0;
-  canvas.height = 0;
-  return { dataUrl, isBlank: blank };
 }
 
 export async function generateSmartBookCover(
@@ -307,3 +352,318 @@ export async function generateSmartBookCover(
   }
   return { coverDataUrl: fallbackUrl, coverPage: 1 };
 }
+
+/**
+ * Extrai texto selecionável de um PDF dentro de um retângulo normalizado (0..1, orientado conforme rotação atual).
+ */
+export async function extractTextInNormalizedRect(params: {
+  pdf: PDFDocumentProxy;
+  pageNumber: number;
+  normRect: { x: number; y: number; width: number; height: number };
+  rotation: number;
+}): Promise<string> {
+  const { pdf, pageNumber, normRect, rotation } = params;
+  const page = await pdf.getPage(pageNumber);
+  try {
+    const normalizedRotation = (((rotation % 360) + 360) % 360) as
+      | 0
+      | 90
+      | 180
+      | 270;
+    const pageRotation = (page.rotate + normalizedRotation) % 360;
+    const viewport = page.getViewport({ scale: 1, rotation: pageRotation });
+    const textContent = await page.getTextContent();
+
+    const rp0 = rotateNormalizedPoint(normRect.x, normRect.y, normalizedRotation);
+    const rp1 = rotateNormalizedPoint(
+      normRect.x + normRect.width,
+      normRect.y + normRect.height,
+      normalizedRotation,
+    );
+    const rx0 = Math.min(rp0.x, rp1.x);
+    const ry0 = Math.min(rp0.y, rp1.y);
+    const rx1 = Math.max(rp0.x, rp1.x);
+    const ry1 = Math.max(rp0.y, rp1.y);
+
+    interface ExtractedSpan {
+      text: string;
+      x: number;
+      y: number;
+      h: number;
+    }
+
+    const hits: ExtractedSpan[] = [];
+    for (const item of textContent.items) {
+      if (!('str' in item) || typeof item.str !== 'string') continue;
+      if (!item.str.trim()) continue;
+      const tx = pdfjsLib.Util.transform(viewport.transform, item.transform);
+      const fontHeight = Math.max(
+        4,
+        Math.hypot(tx[2], tx[3]) || Math.abs(item.height || 10),
+      );
+      const spanWidth = Math.max(
+        2,
+        item.width || item.str.length * fontHeight * 0.45,
+      );
+      const x0 = tx[4] / Math.max(1, viewport.width);
+      const yBottom = tx[5] / Math.max(1, viewport.height);
+      const yTop = (tx[5] - fontHeight) / Math.max(1, viewport.height);
+      const x1 = (tx[4] + spanWidth) / Math.max(1, viewport.width);
+
+      const overlaps = x1 >= rx0 && x0 <= rx1 && yBottom >= ry0 && yTop <= ry1;
+      if (overlaps) {
+        hits.push({
+          text: item.str,
+          x: tx[4],
+          y: tx[5],
+          h: fontHeight,
+        });
+      }
+    }
+
+    if (hits.length === 0) return '';
+
+    hits.sort((a, b) => {
+      if (Math.abs(a.y - b.y) > Math.min(a.h, b.h) * 0.55) {
+        return a.y - b.y;
+      }
+      return a.x - b.x;
+    });
+
+    const lines: string[] = [];
+    let currentLine = hits[0].text;
+    let lastY = hits[0].y;
+    let lastH = hits[0].h;
+
+    for (let i = 1; i < hits.length; i++) {
+      const item = hits[i];
+      if (Math.abs(item.y - lastY) > Math.max(6, lastH * 0.6)) {
+        lines.push(currentLine.trim());
+        currentLine = item.text;
+      } else {
+        const needsSpace =
+          currentLine.length > 0 &&
+          !currentLine.endsWith(' ') &&
+          !item.text.startsWith(' ');
+        currentLine += (needsSpace ? ' ' : '') + item.text;
+      }
+      lastY = item.y;
+      lastH = item.h;
+    }
+    if (currentLine.trim()) {
+      lines.push(currentLine.trim());
+    }
+
+    return lines.join('\n').trim();
+  } finally {
+    try {
+      page.cleanup();
+    } catch {
+      // Limpeza opcional
+    }
+  }
+}
+
+/**
+ * Gera imagem rasterizada nítida (cores originais do PDF) de uma região retangular normalizada.
+ */
+export async function captureClipImageFromPage(params: {
+  pdf: PDFDocumentProxy;
+  pageNumber: number;
+  normRect: { x: number; y: number; width: number; height: number };
+  rotation: number;
+}): Promise<{ blob: Blob; width: number; height: number }> {
+  const { pdf, pageNumber, normRect, rotation } = params;
+  const page = await pdf.getPage(pageNumber);
+  const fullCanvas = document.createElement('canvas');
+  const cropCanvas = document.createElement('canvas');
+  try {
+    const normalizedRotation = (((rotation % 360) + 360) % 360) as
+      | 0
+      | 90
+      | 180
+      | 270;
+    const pageRotation = (page.rotate + normalizedRotation) % 360;
+    const renderScale = 2.0;
+    const viewport = page.getViewport({
+      scale: renderScale,
+      rotation: pageRotation,
+    });
+
+    fullCanvas.width = Math.max(1, Math.floor(viewport.width));
+    fullCanvas.height = Math.max(1, Math.floor(viewport.height));
+    const fullCtx = fullCanvas.getContext('2d', { alpha: false });
+    if (!fullCtx) {
+      throw new Error('Contexto 2D indisponível para recorte.');
+    }
+    fullCtx.fillStyle = '#FFFFFF';
+    fullCtx.fillRect(0, 0, fullCanvas.width, fullCanvas.height);
+
+    await page.render({
+      canvas: fullCanvas,
+      canvasContext: fullCtx,
+      viewport,
+    }).promise;
+
+    const rp0 = rotateNormalizedPoint(normRect.x, normRect.y, normalizedRotation);
+    const rp1 = rotateNormalizedPoint(
+      normRect.x + normRect.width,
+      normRect.y + normRect.height,
+      normalizedRotation,
+    );
+    const rotRectX = Math.max(0, Math.min(rp0.x, rp1.x));
+    const rotRectY = Math.max(0, Math.min(rp0.y, rp1.y));
+    const rotRectW = Math.max(0.01, Math.abs(rp1.x - rp0.x));
+    const rotRectH = Math.max(0.01, Math.abs(rp1.y - rp0.y));
+
+    const sx = Math.max(0, Math.floor(rotRectX * fullCanvas.width));
+    const sy = Math.max(0, Math.floor(rotRectY * fullCanvas.height));
+    const sw = Math.max(
+      16,
+      Math.min(fullCanvas.width - sx, Math.ceil(rotRectW * fullCanvas.width)),
+    );
+    const sh = Math.max(
+      16,
+      Math.min(fullCanvas.height - sy, Math.ceil(rotRectH * fullCanvas.height)),
+    );
+
+    cropCanvas.width = sw;
+    cropCanvas.height = sh;
+    const cropCtx = cropCanvas.getContext('2d', { alpha: false });
+    if (!cropCtx) {
+      throw new Error('Contexto 2D indisponível para recorte.');
+    }
+    cropCtx.drawImage(fullCanvas, sx, sy, sw, sh, 0, 0, sw, sh);
+
+    const blob = await new Promise<Blob>((resolve, reject) => {
+      cropCanvas.toBlob(
+        (b) => {
+          if (b) resolve(b);
+          else reject(new Error('Falha ao codificar imagem recortada.'));
+        },
+        'image/png',
+      );
+    });
+
+    return { blob, width: sw, height: sh };
+  } finally {
+    fullCanvas.width = 0;
+    fullCanvas.height = 0;
+    cropCanvas.width = 0;
+    cropCanvas.height = 0;
+    try {
+      page.cleanup();
+    } catch {
+      // Limpeza opcional
+    }
+  }
+}
+
+export interface PdfTextRun {
+  str: string;
+  xRatio: number;
+  yTopRatio: number;
+  widthRatio: number;
+  heightRatio: number;
+}
+
+export async function getPageTextRuns(params: {
+  pdf: PDFDocumentProxy;
+  pageNumber: number;
+  rotation: number;
+  signal?: AbortSignal;
+}): Promise<PdfTextRun[]> {
+  const { pdf, pageNumber, rotation, signal } = params;
+  if (signal?.aborted) return [];
+  const page = await pdf.getPage(pageNumber);
+  try {
+    if (signal?.aborted) return [];
+    const normalizedRotation = (((rotation % 360) + 360) % 360) as
+      | 0
+      | 90
+      | 180
+      | 270;
+    const pageRotation = (page.rotate + normalizedRotation) % 360;
+    const viewport = page.getViewport({ scale: 1, rotation: pageRotation });
+    const textContent = await page.getTextContent();
+    if (signal?.aborted) return [];
+
+    const vw = Math.max(1, viewport.width);
+    const vh = Math.max(1, viewport.height);
+    const runs: PdfTextRun[] = [];
+    for (const item of textContent.items) {
+      if (!('str' in item) || typeof item.str !== 'string') continue;
+      if (!item.str) continue;
+      const tx = pdfjsLib.Util.transform(viewport.transform, item.transform);
+      const fontHeight = Math.max(
+        4,
+        Math.hypot(tx[2], tx[3]) || Math.abs(item.height || 10),
+      );
+      const spanWidth = Math.max(
+        2,
+        item.width || item.str.length * fontHeight * 0.45,
+      );
+      runs.push({
+        str: item.str,
+        xRatio: Math.max(0, Math.min(1, tx[4] / vw)),
+        yTopRatio: Math.max(0, Math.min(1, (tx[5] - fontHeight) / vh)),
+        widthRatio: Math.max(0.004, Math.min(1, spanWidth / vw)),
+        heightRatio: Math.max(0.008, Math.min(0.25, (fontHeight * 1.15) / vh)),
+      });
+    }
+    return runs;
+  } finally {
+    try {
+      page.cleanup();
+    } catch {
+      // Limpeza opcional
+    }
+  }
+}
+
+export interface PdfSearchMatch {
+  pageNumber: number;
+  snippet: string;
+}
+
+export async function searchPdfDocumentText(
+  pdf: PDFDocumentProxy,
+  query: string,
+  signal?: AbortSignal,
+): Promise<PdfSearchMatch[]> {
+  const clean = query.trim().toLocaleLowerCase('pt-BR');
+  if (!clean) return [];
+
+  const matches: PdfSearchMatch[] = [];
+  for (let p = 1; p <= pdf.numPages; p++) {
+    if (signal?.aborted) break;
+    const page = await pdf.getPage(p);
+    try {
+      const content = await page.getTextContent();
+      const rawText = content.items
+        .map((it) => ('str' in it && typeof it.str === 'string' ? it.str : ''))
+        .join(' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      const lower = rawText.toLocaleLowerCase('pt-BR');
+      const idx = lower.indexOf(clean);
+      if (idx !== -1) {
+        const start = Math.max(0, idx - 32);
+        const end = Math.min(rawText.length, idx + clean.length + 48);
+        const snippet =
+          (start > 0 ? '…' : '') +
+          rawText.slice(start, end).trim() +
+          (end < rawText.length ? '…' : '');
+        matches.push({ pageNumber: p, snippet });
+      }
+    } finally {
+      try {
+        page.cleanup();
+      } catch {
+        // Limpeza opcional
+      }
+    }
+  }
+  return matches;
+}
+

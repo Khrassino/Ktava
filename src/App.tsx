@@ -1,11 +1,32 @@
-import React, { useCallback, useEffect, useState } from 'react';
-import { WifiOff } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AlertTriangle, Check, Copy, WifiOff, X } from 'lucide-react';
 import { BookSettingsModal } from './components/BookSettingsModal';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { LibraryHome } from './components/LibraryHome';
 import { PenTestModal } from './components/PenTestModal';
 import { ReaderView } from './components/ReaderView';
 import { SettingsModal } from './components/SettingsModal';
+import { clampSplitRatio } from './core/blocksAndLinks';
+import {
+  detectUnexpectedReload,
+  formatDiagnosticReport,
+  recordDiagnostic,
+  updateSessionHeartbeat,
+} from './core/diagnostics';
 import { createDefaultAppSettings } from './core/homeSections';
+import {
+  cloneReadingState,
+  closeReaderTab,
+  closeReferencePane,
+  closeTabsForRemovedBook,
+  createEmptyWorkspaceSession,
+  normalizeWorkspaceSession,
+  openBookInReference,
+  openBookInStudy,
+  popReferenceHistory,
+  selectReaderTab,
+  swapStudyAndReferenceRoles,
+} from './core/session';
 import { applyThemeTokensToRoot } from './core/themes';
 import { useOnlineStatus } from './hooks/useOnlineStatus';
 import { usePWAInstall } from './hooks/usePWAInstall';
@@ -14,10 +35,13 @@ import {
   loadAllBooks,
   loadCollections,
   loadSettings,
+  loadWorkspaceSession,
   removeBookFromLibrary,
   saveBook,
   saveCollection,
   saveSettings,
+  saveWorkspaceSession,
+  saveWorkspaceSessionSyncMirror,
 } from './storage/db';
 import {
   extractDroppedPdfInputs,
@@ -31,6 +55,7 @@ import type {
   BookReadingState,
   BookRecord,
   CollectionRecord,
+  WorkspaceSessionState,
 } from './types/ktava';
 
 export default function App() {
@@ -39,10 +64,13 @@ export default function App() {
   const [settings, setSettings] = useState<AppSettings>(() =>
     createDefaultAppSettings(),
   );
+  const [session, setSession] = useState<WorkspaceSessionState>(() =>
+    createEmptyWorkspaceSession(),
+  );
   const [isLoaded, setIsLoaded] = useState(false);
 
-  const [openTabHashes, setOpenTabHashes] = useState<string[]>([]);
-  const [activeTabHash, setActiveTabHash] = useState<string | null>(null);
+  const [recoveryNotice, setRecoveryNotice] = useState<string | null>(null);
+  const [copiedRecoveryReport, setCopiedRecoveryReport] = useState(false);
 
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [isPenTestOpen, setIsPenTestOpen] = useState(false);
@@ -55,20 +83,59 @@ export default function App() {
   const { isInstallable, install } = usePWAInstall();
   const isOnline = useOnlineStatus();
 
-  // Carrega biblioteca, coleções e configurações do IndexedDB
+  const sessionRef = useRef(session);
+  sessionRef.current = session;
+  const sessionSaveTimerRef = useRef<number | null>(null);
+  const bookSyncTimersRef = useRef<Map<string, number>>(new Map());
+
+  // Carrega biblioteca, coleções, configurações e sessão persistida do IndexedDB/localStorage
   useEffect(() => {
     let mounted = true;
     (async () => {
       try {
-        const [loadedBooks, loadedCols, loadedSettings] = await Promise.all([
-          loadAllBooks(),
-          loadCollections(),
-          loadSettings(),
-        ]);
+        const [loadedBooks, loadedCols, loadedSettings, loadedSession] =
+          await Promise.all([
+            loadAllBooks(),
+            loadCollections(),
+            loadSettings(),
+            loadWorkspaceSession(),
+          ]);
         if (!mounted) return;
         setBooks(loadedBooks);
         setCollections(loadedCols);
         setSettings(loadedSettings);
+
+        const normalized = normalizeWorkspaceSession(loadedSession, loadedBooks);
+        const reloadCheck = detectUnexpectedReload(loadedSession);
+        if (reloadCheck.isUnexpectedReload) {
+          recordDiagnostic(
+            'unexpected-reload',
+            reloadCheck.reason || 'Recarregamento inesperado detectado.',
+            {
+              context: {
+                navType: reloadCheck.navType,
+                tabsRestored: normalized.tabs.length,
+                view: normalized.view,
+              },
+            },
+          );
+          if (normalized.view === 'reader' && normalized.tabs.length > 0) {
+            setRecoveryNotice(
+              'Sessão restaurada após recarregamento inesperado.',
+            );
+          }
+        }
+
+        setSession(normalized);
+        updateSessionHeartbeat(normalized);
+      } catch (err) {
+        recordDiagnostic(
+          'storage-error',
+          err instanceof Error
+            ? `Falha ao carregar dados iniciais: ${err.message}`
+            : 'Falha ao carregar dados iniciais.',
+          { stack: err instanceof Error ? err.stack : undefined },
+        );
       } finally {
         if (mounted) setIsLoaded(true);
       }
@@ -77,6 +144,48 @@ export default function App() {
       mounted = false;
     };
   }, []);
+
+  // Persiste continuamente a sessão (espelho síncrono + IndexedDB com debounce curto e flush em pagehide/visibilitychange)
+  useEffect(() => {
+    if (!isLoaded) return;
+    saveWorkspaceSessionSyncMirror(session);
+    updateSessionHeartbeat(session);
+
+    if (sessionSaveTimerRef.current !== null) {
+      window.clearTimeout(sessionSaveTimerRef.current);
+    }
+    sessionSaveTimerRef.current = window.setTimeout(() => {
+      sessionSaveTimerRef.current = null;
+      void saveWorkspaceSession(sessionRef.current);
+    }, 220);
+
+    return () => {
+      if (sessionSaveTimerRef.current !== null) {
+        window.clearTimeout(sessionSaveTimerRef.current);
+        sessionSaveTimerRef.current = null;
+      }
+    };
+  }, [session, isLoaded]);
+
+  useEffect(() => {
+    if (!isLoaded) return;
+    const flushNow = () => {
+      saveWorkspaceSessionSyncMirror(sessionRef.current);
+      updateSessionHeartbeat(sessionRef.current);
+      void saveWorkspaceSession(sessionRef.current);
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        flushNow();
+      }
+    };
+    window.addEventListener('pagehide', flushNow);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.removeEventListener('pagehide', flushNow);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [isLoaded]);
 
   // Aplica design tokens e acompanha o tema do sistema se habilitado
   useEffect(() => {
@@ -122,13 +231,7 @@ export default function App() {
         }
         setBooks(currentBooks);
         if (openFirstImported && firstImported && inputs.length === 1) {
-          // Abre automaticamente se veio de um reimport no leitor
-          setOpenTabHashes((prev) =>
-            prev.includes(firstImported!.contentHash)
-              ? prev
-              : [...prev, firstImported!.contentHash],
-          );
-          setActiveTabHash(firstImported.contentHash);
+          setSession((prev) => openBookInStudy(prev, firstImported!));
         }
       } catch (err) {
         setImportError(
@@ -230,25 +333,131 @@ export default function App() {
       prev.map((b) => (b.contentHash === book.contentHash ? updated : b)),
     );
     void saveBook(updated);
-
-    setOpenTabHashes((prev) =>
-      prev.includes(book.contentHash) ? prev : [...prev, book.contentHash],
-    );
-    setActiveTabHash(book.contentHash);
+    setSession((prev) => openBookInStudy(prev, updated));
   }, []);
 
-  const handleCloseTab = useCallback(
-    (contentHash: string) => {
-      setOpenTabHashes((prev) => {
-        const next = prev.filter((h) => h !== contentHash);
-        if (activeTabHash === contentHash) {
-          setActiveTabHash(next.length > 0 ? next[next.length - 1] : null);
-        }
-        return next;
+  const handleSelectTab = useCallback((tabId: string) => {
+    setSession((prev) => selectReaderTab(prev, tabId));
+  }, []);
+
+  const handleOpenInReference = useCallback(
+    (
+      bookHash: string,
+      options?: {
+        forceNewTab?: boolean;
+        pushHistory?: boolean;
+        initialReadingState?: Partial<BookReadingState>;
+      },
+    ) => {
+      const targetBook = books.find((b) => b.contentHash === bookHash);
+      if (!targetBook) return null;
+      let createdTabId: string | null = null;
+      setSession((prev) => {
+        const res = openBookInReference(prev, targetBook, options);
+        createdTabId = res.targetTabId;
+        return res.session;
+      });
+      return createdTabId;
+    },
+    [books],
+  );
+
+  const handleOpenInNewTab = useCallback(
+    (
+      bookHash: string,
+      initialReadingState?: Partial<BookReadingState>,
+    ) => {
+      const targetBook = books.find((b) => b.contentHash === bookHash);
+      if (!targetBook) return;
+      setSession((prev) => {
+        const existing = prev.tabs.find((t) => t.bookHash === bookHash);
+        const tabId = existing
+          ? `${bookHash}::ref-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`
+          : bookHash;
+        const nextTabs = [
+          ...prev.tabs,
+          { id: tabId, bookHash, addedAt: Date.now() },
+        ];
+        const nextState: BookReadingState = {
+          ...cloneReadingState(targetBook.readingState),
+          ...(initialReadingState ?? {}),
+          annotationMode: false,
+        };
+        const nextHistory =
+          prev.referenceTabId && prev.referenceTabId !== tabId
+            ? [
+                ...prev.referenceHistory,
+                {
+                  tabId: prev.referenceTabId,
+                  bookHash:
+                    prev.tabs.find((t) => t.id === prev.referenceTabId)
+                      ?.bookHash ?? bookHash,
+                  readingState: cloneReadingState(
+                    prev.tabReadingStates[prev.referenceTabId] ??
+                      targetBook.readingState,
+                  ),
+                  savedAt: Date.now(),
+                },
+              ].slice(-20)
+            : prev.referenceHistory;
+        return {
+          ...prev,
+          view: 'reader',
+          tabs: nextTabs,
+          referenceTabId: tabId,
+          tabReadingStates: {
+            ...prev.tabReadingStates,
+            [tabId]: nextState,
+          },
+          referenceHistory: nextHistory,
+          updatedAt: Date.now(),
+        };
       });
     },
-    [activeTabHash],
+    [books],
   );
+
+  const handleCloseTab = useCallback((tabId: string) => {
+    setSession((prev) => closeReaderTab(prev, tabId));
+  }, []);
+
+  const handleCloseReferencePane = useCallback(() => {
+    setSession((prev) => closeReferencePane(prev));
+  }, []);
+
+  const handleSwapRoles = useCallback(() => {
+    setSession((prev) => swapStudyAndReferenceRoles(prev));
+  }, []);
+
+  const handlePopReferenceHistory = useCallback(() => {
+    setSession((prev) => popReferenceHistory(prev, books));
+  }, [books]);
+
+  const handleSetSplitRatio = useCallback((ratio: number) => {
+    const clamped = clampSplitRatio(ratio);
+    setSession((prev) =>
+      Math.abs(prev.splitRatio - clamped) < 0.002
+        ? prev
+        : { ...prev, splitRatio: clamped, updatedAt: Date.now() },
+    );
+  }, []);
+
+  const handleToggleReferenceAnnotations = useCallback(() => {
+    setSession((prev) => ({
+      ...prev,
+      referenceAnnotationsVisible: !prev.referenceAnnotationsVisible,
+      updatedAt: Date.now(),
+    }));
+  }, []);
+
+  const handleBackToLibrary = useCallback(() => {
+    // Somente ação explícita do usuário altera session.view para 'home'
+    setSession((prev) => ({
+      ...prev,
+      view: 'home',
+      updatedAt: Date.now(),
+    }));
+  }, []);
 
   const handleToggleFavorite = useCallback((book: BookRecord) => {
     const updated = { ...book, isFavorite: !book.isFavorite };
@@ -273,14 +482,11 @@ export default function App() {
     await saveBook(updated);
   }, []);
 
-  const handleRemoveBook = useCallback(
-    async (contentHash: string) => {
-      await removeBookFromLibrary(contentHash);
-      setBooks((prev) => prev.filter((b) => b.contentHash !== contentHash));
-      handleCloseTab(contentHash);
-    },
-    [handleCloseTab],
-  );
+  const handleRemoveBook = useCallback(async (contentHash: string) => {
+    await removeBookFromLibrary(contentHash);
+    setBooks((prev) => prev.filter((b) => b.contentHash !== contentHash));
+    setSession((prev) => closeTabsForRemovedBook(prev, contentHash));
+  }, []);
 
   const handleCreateCollection = useCallback(async (name: string) => {
     const slug = name
@@ -321,27 +527,73 @@ export default function App() {
     [settings, handleUpdateSettings],
   );
 
-  const handleUpdateBookReadingState = useCallback(
-    (contentHash: string, readingState: BookReadingState) => {
-      setBooks((prev) =>
-        prev.map((b) => {
-          if (b.contentHash !== contentHash) return b;
-          const updated = { ...b, readingState, lastReadAt: Date.now() };
-          void saveBook(updated);
-          return updated;
-        }),
-      );
+  const handleUpdateTabReadingState = useCallback(
+    (tabId: string, readingState: BookReadingState) => {
+      let targetBookHash: string | null = null;
+      setSession((prev) => {
+        const tab = prev.tabs.find((t) => t.id === tabId);
+        if (!tab) return prev;
+        targetBookHash = tab.bookHash;
+        return {
+          ...prev,
+          tabReadingStates: {
+            ...prev.tabReadingStates,
+            [tabId]: readingState,
+          },
+          updatedAt: Date.now(),
+        };
+      });
+
+      if (!targetBookHash) return;
+      const hash = targetBookHash;
+      // Sincroniza readingState no livro com throttle para evitar gravações repetidas durante rolagem contínua
+      const prevTimer = bookSyncTimersRef.current.get(hash);
+      if (prevTimer !== undefined) {
+        window.clearTimeout(prevTimer);
+      }
+      const timer = window.setTimeout(() => {
+        bookSyncTimersRef.current.delete(hash);
+        setBooks((prev) =>
+          prev.map((b) => {
+            if (b.contentHash !== hash) return b;
+            const updated = { ...b, readingState, lastReadAt: Date.now() };
+            void saveBook(updated);
+            return updated;
+          }),
+        );
+      }, 450);
+      bookSyncTimersRef.current.set(hash, timer);
     },
     [],
   );
 
-  const openTabs = openTabHashes
-    .map((hash) => books.find((b) => b.contentHash === hash))
-    .filter((b): b is BookRecord => Boolean(b));
+  const handleCopyRecoveryReport = useCallback(async () => {
+    const report = formatDiagnosticReport({
+      session: sessionRef.current,
+      extraNote: recoveryNotice ?? undefined,
+    });
+    try {
+      await navigator.clipboard.writeText(report);
+      setCopiedRecoveryReport(true);
+      window.setTimeout(() => setCopiedRecoveryReport(false), 2500);
+    } catch {
+      // Fallback silencioso
+    }
+  }, [recoveryNotice]);
 
-  const activeBook = activeTabHash
-    ? books.find((b) => b.contentHash === activeTabHash) ?? null
-    : null;
+  const studyTab = useMemo(
+    () => session.tabs.find((t) => t.id === session.studyTabId) ?? null,
+    [session.tabs, session.studyTabId],
+  );
+  const studyBook = useMemo(
+    () =>
+      studyTab
+        ? books.find((b) => b.contentHash === studyTab.bookHash) ?? null
+        : null,
+    [books, studyTab],
+  );
+
+  const showReader = session.view === 'reader' && Boolean(studyBook && studyTab);
 
   if (!isLoaded) {
     return (
@@ -356,21 +608,42 @@ export default function App() {
 
   return (
     <>
-      {activeBook ? (
-        <ReaderView
-          openTabs={openTabs}
-          activeBook={activeBook}
-          settings={settings}
-          effectiveTheme={effectiveTheme}
-          onSelectTab={setActiveTabHash}
-          onCloseTab={handleCloseTab}
-          onBackToLibrary={() => setActiveTabHash(null)}
-          onUpdateBookReadingState={handleUpdateBookReadingState}
-          onUpdateSettings={handleUpdateSettings}
-          onOpenSettings={() => setIsSettingsOpen(true)}
-          onOpenPenTest={() => setIsPenTestOpen(true)}
-          onReimportRequest={handleOpenNativePicker}
-        />
+      {showReader && studyBook && studyTab ? (
+        <ErrorBoundary
+          scope="reader"
+          session={session}
+          onRecoverSession={() => {
+            setSession((prev) =>
+              normalizeWorkspaceSession(
+                { ...prev, view: 'reader' },
+                books,
+              ),
+            );
+          }}
+          onBackToLibrary={handleBackToLibrary}
+        >
+          <ReaderView
+            books={books}
+            session={session}
+            settings={settings}
+            effectiveTheme={effectiveTheme}
+            onSelectTab={handleSelectTab}
+            onOpenInReference={handleOpenInReference}
+            onOpenInNewTab={handleOpenInNewTab}
+            onCloseTab={handleCloseTab}
+            onCloseReferencePane={handleCloseReferencePane}
+            onSwapRoles={handleSwapRoles}
+            onPopReferenceHistory={handlePopReferenceHistory}
+            onSetSplitRatio={handleSetSplitRatio}
+            onToggleReferenceAnnotations={handleToggleReferenceAnnotations}
+            onBackToLibrary={handleBackToLibrary}
+            onUpdateTabReadingState={handleUpdateTabReadingState}
+            onUpdateSettings={handleUpdateSettings}
+            onOpenSettings={() => setIsSettingsOpen(true)}
+            onOpenPenTest={() => setIsPenTestOpen(true)}
+            onReimportRequest={handleOpenNativePicker}
+          />
+        </ErrorBoundary>
       ) : (
         <LibraryHome
           books={books}
@@ -391,6 +664,45 @@ export default function App() {
           onCreateCollection={handleCreateCollection}
           onDeleteCollection={handleDeleteCollection}
         />
+      )}
+
+      {/* Aviso discreto de sessão restaurada após recarregamento inesperado */}
+      {recoveryNotice && (
+        <div
+          className="fixed bottom-4 right-4 z-50 flex max-w-md items-center gap-2.5 rounded-xl border px-3.5 py-2.5 text-xs shadow-lg"
+          style={{
+            backgroundColor: 'var(--kt-surface)',
+            borderColor: 'var(--kt-accent)',
+            color: 'var(--kt-text)',
+          }}
+          role="status"
+          data-testid="unexpected-reload-banner"
+        >
+          <AlertTriangle size={15} strokeWidth={1.75} style={{ color: '#f59e0b' }} />
+          <span className="flex-1">{recoveryNotice}</span>
+          <button
+            type="button"
+            onClick={() => void handleCopyRecoveryReport()}
+            className="flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium hover:opacity-85"
+            style={{
+              borderColor: 'var(--kt-border)',
+              backgroundColor: 'var(--kt-surface-elevated)',
+              color: 'var(--kt-text)',
+            }}
+          >
+            {copiedRecoveryReport ? <Check size={12} /> : <Copy size={12} />}
+            <span>{copiedRecoveryReport ? 'Copiado' : 'Copiar relatório'}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setRecoveryNotice(null)}
+            aria-label="Dispensar aviso"
+            className="flex h-6 w-6 items-center justify-center rounded-md hover:opacity-75"
+            style={{ color: 'var(--kt-text-muted)' }}
+          >
+            <X size={13} />
+          </button>
+        </div>
       )}
 
       {/* Overlay de arrastar e soltar PDF */}
@@ -437,6 +749,7 @@ export default function App() {
         isOpen={isSettingsOpen}
         onClose={() => setIsSettingsOpen(false)}
         settings={settings}
+        session={session}
         onUpdateSettings={handleUpdateSettings}
         onOpenPenTest={() => {
           setIsSettingsOpen(false);

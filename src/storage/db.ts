@@ -1,10 +1,12 @@
 import type {
   AppSettings,
+  AssetRecord,
   BookRecord,
   CollectionRecord,
   LinkRecord,
   PageAnnotationRecord,
   PdfStorageMode,
+  WorkspaceSessionState,
 } from '../types/ktava';
 import {
   createDefaultAppSettings,
@@ -168,6 +170,15 @@ export async function loadSettings(): Promise<AppSettings> {
         ? saved.homeSections
         : defaults.homeSections,
     toolbarItems: toolbarWithAnnotate,
+    splitScreen: {
+      enabled: Boolean(saved.splitScreen?.enabled),
+      secondaryBookHash: saved.splitScreen?.secondaryBookHash ?? null,
+      splitRatio:
+        typeof saved.splitScreen?.splitRatio === 'number' &&
+        Number.isFinite(saved.splitScreen.splitRatio)
+          ? Math.max(0.25, Math.min(0.75, saved.splitScreen.splitRatio))
+          : 0.5,
+    },
   };
 }
 
@@ -176,6 +187,71 @@ export async function saveSettings(settings: AppSettings): Promise<void> {
   const tx = db.transaction('settings', 'readwrite');
   tx.objectStore('settings').put({ ...settings, id: 'app' });
   await txDone(tx);
+}
+
+const SESSION_MIRROR_KEY = 'ktava:session-mirror:v1';
+
+export function saveWorkspaceSessionSyncMirror(
+  session: WorkspaceSessionState,
+): void {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.setItem(SESSION_MIRROR_KEY, JSON.stringify(session));
+    }
+  } catch {
+    // Ignora cota excedida
+  }
+}
+
+export async function loadWorkspaceSession(): Promise<WorkspaceSessionState | null> {
+  let idbSession: WorkspaceSessionState | null = null;
+  try {
+    const db = await openDb();
+    const tx = db.transaction('settings', 'readonly');
+    const saved = await idbReq<
+      (WorkspaceSessionState & { id: string }) | undefined
+    >(tx.objectStore('settings').get('session'));
+    if (saved && saved.version === 1) {
+      idbSession = saved;
+    }
+  } catch {
+    idbSession = null;
+  }
+
+  let mirrorSession: WorkspaceSessionState | null = null;
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      const raw = window.localStorage.getItem(SESSION_MIRROR_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as WorkspaceSessionState;
+        if (parsed && parsed.version === 1) {
+          mirrorSession = parsed;
+        }
+      }
+    }
+  } catch {
+    mirrorSession = null;
+  }
+
+  if (!idbSession) return mirrorSession;
+  if (!mirrorSession) return idbSession;
+  return (mirrorSession.updatedAt ?? 0) >= (idbSession.updatedAt ?? 0)
+    ? mirrorSession
+    : idbSession;
+}
+
+export async function saveWorkspaceSession(
+  session: WorkspaceSessionState,
+): Promise<void> {
+  saveWorkspaceSessionSyncMirror(session);
+  try {
+    const db = await openDb();
+    const tx = db.transaction('settings', 'readwrite');
+    tx.objectStore('settings').put({ ...session, id: 'session' });
+    await txDone(tx);
+  } catch {
+    // Espelho síncrono já preservado
+  }
 }
 
 export async function loadAllBooks(): Promise<BookRecord[]> {
@@ -303,6 +379,62 @@ export async function loadLinksForBook(
   return Array.from(map.values());
 }
 
+export async function saveLink(link: LinkRecord): Promise<void> {
+  const db = await openDb();
+  const tx = db.transaction('links', 'readwrite');
+  tx.objectStore('links').put(link);
+  await txDone(tx);
+}
+
+export async function deleteLink(id: string): Promise<void> {
+  const db = await openDb();
+  const tx = db.transaction('links', 'readwrite');
+  tx.objectStore('links').delete(id);
+  await txDone(tx);
+}
+
+export async function syncBookLinks(
+  prevIds: string[],
+  nextLinks: LinkRecord[],
+): Promise<void> {
+  const db = await openDb();
+  const tx = db.transaction('links', 'readwrite');
+  const store = tx.objectStore('links');
+  const nextIdSet = new Set(nextLinks.map((l) => l.id));
+  for (const id of prevIds) {
+    if (!nextIdSet.has(id)) {
+      store.delete(id);
+    }
+  }
+  for (const link of nextLinks) {
+    store.put(link);
+  }
+  await txDone(tx);
+}
+
+export async function saveAsset(asset: AssetRecord): Promise<void> {
+  const db = await openDb();
+  const tx = db.transaction('assets', 'readwrite');
+  tx.objectStore('assets').put(asset);
+  await txDone(tx);
+}
+
+export async function loadAsset(id: string): Promise<AssetRecord | null> {
+  const db = await openDb();
+  const tx = db.transaction('assets', 'readonly');
+  const rec = await idbReq<AssetRecord | undefined>(
+    tx.objectStore('assets').get(id),
+  );
+  return rec ?? null;
+}
+
+export async function deleteAsset(id: string): Promise<void> {
+  const db = await openDb();
+  const tx = db.transaction('assets', 'readwrite');
+  tx.objectStore('assets').delete(id);
+  await txDone(tx);
+}
+
 // ============================================================================
 // Armazenamento do PDF: File System Access API -> OPFS -> IndexedDB Blob
 // ============================================================================
@@ -370,6 +502,9 @@ export async function storePdfBinaryOrHandle(params: {
   fileHandle?: FileSystemFileHandle | null;
 }): Promise<PdfStorageMode> {
   const { contentHash, buffer, fileHandle } = params;
+  if (buffer.byteLength === 0) {
+    throw new Error('Falha ao salvar PDF: buffer vazio (0 bytes).');
+  }
   await requestPersistentStorage();
 
   if (fileHandle) {

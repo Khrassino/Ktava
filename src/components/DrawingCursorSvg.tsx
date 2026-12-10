@@ -7,6 +7,7 @@ interface DrawingCursorSvgProps {
   thickness: number;
   fg: string;
   halo: string;
+  variant?: 'drawing' | 'eraser';
   className?: string;
   haloGroupRef?: React.RefObject<SVGGElement | null>;
   fgGroupRef?: React.RefObject<SVGGElement | null>;
@@ -24,18 +25,33 @@ export const DRAWING_CURSOR_STYLE_OPTIONS: Array<{
   { id: 'ring', label: 'Círculo' },
 ];
 
+export function computeDashedCircleArray(radius: number): string {
+  const safeR = Math.max(3, radius);
+  const circumference = 2 * Math.PI * safeR;
+  const dashCount = Math.max(6, Math.round(circumference / 9));
+  const step = circumference / dashCount;
+  const dash = Math.max(1.5, step * 0.56);
+  const gap = Math.max(1.5, step * 0.44);
+  return `${dash.toFixed(2)} ${gap.toFixed(2)}`;
+}
+
 export const DrawingCursorSvg: React.FC<DrawingCursorSvgProps> = ({
   cursorStyle,
   size,
   thickness,
   fg,
   halo,
+  variant = 'drawing',
   className,
   haloGroupRef,
   fgGroupRef,
 }) => {
-  const clampedSize = Math.max(8, Math.min(44, size));
-  const clampedThickness = Math.max(1, Math.min(4, thickness));
+  const maxSize = variant === 'eraser' ? 96 : 44;
+  const clampedSize = Math.max(8, Math.min(maxSize, size));
+  const clampedThickness = Math.max(
+    1,
+    Math.min(variant === 'eraser' ? 2.5 : 4, thickness),
+  );
   const pad = Math.ceil(clampedThickness + 4);
   const boxSize = clampedSize + pad * 2;
   const half = boxSize / 2;
@@ -43,11 +59,27 @@ export const DrawingCursorSvg: React.FC<DrawingCursorSvgProps> = ({
   const dotRadius = Math.max(1.5, Math.min(5, clampedThickness * 1.1 + clampedSize * 0.04));
   const gap = Math.max(3, dotRadius + 2.5);
   const arm = clampedSize / 2;
-  const diag = (clampedSize * 0.36);
+  const diag = clampedSize * 0.36;
+  const eraserDashArray = computeDashedCircleArray(r);
 
   const renderShapes = (isHalo: boolean) => {
     const sw = isHalo ? clampedThickness + 2 : clampedThickness;
     const dr = isHalo ? dotRadius + 1 : dotRadius;
+
+    if (variant === 'eraser') {
+      return (
+        <circle
+          cx={half}
+          cy={half}
+          r={r}
+          fill="none"
+          stroke="currentColor"
+          strokeWidth={sw}
+          strokeDasharray={eraserDashArray}
+          strokeLinecap="round"
+        />
+      );
+    }
 
     switch (cursorStyle) {
       case 'dot':
@@ -178,6 +210,7 @@ export const DrawingCursorSvg: React.FC<DrawingCursorSvgProps> = ({
       width={boxSize}
       height={boxSize}
       viewBox={`0 0 ${boxSize} ${boxSize}`}
+      data-cursor-variant={variant}
       className={className}
       style={{ overflow: 'visible' }}
       aria-hidden="true"

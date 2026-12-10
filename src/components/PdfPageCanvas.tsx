@@ -1,7 +1,23 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { getPageSurfaceBackground } from '../core/themes';
-import { renderPdfPageToCanvas, type PdfDocument } from '../pdf/pdfEngine';
+import {
+  getPageTextRuns,
+  renderPdfPageToCanvas,
+  type PdfDocument,
+  type PdfTextRun,
+} from '../pdf/pdfEngine';
 import type { PageAppearanceConfig } from '../types/ktava';
+
+export interface PdfTextSelectionPayload {
+  pageNumber: number;
+  text: string;
+  pageRelRect: {
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+  };
+}
 
 interface PdfPageCanvasProps {
   pdf: PdfDocument;
@@ -12,6 +28,9 @@ interface PdfPageCanvasProps {
   rotation: number;
   appearance: PageAppearanceConfig;
   shouldRender: boolean;
+  selectableText?: boolean;
+  searchQuery?: string;
+  onTextSelection?: (selection: PdfTextSelectionPayload | null) => void;
 }
 
 export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
@@ -23,10 +42,15 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
   rotation,
   appearance,
   shouldRender,
+  selectableText = false,
+  searchQuery = '',
+  onTextSelection,
 }) => {
+  const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const lastRenderedScaleRef = useRef<number | null>(null);
   const lastNonScaleKeyRef = useRef<string>('');
+  const [textRuns, setTextRuns] = useState<PdfTextRun[]>([]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -89,10 +113,91 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
     shouldRender,
   ]);
 
+  const normalizedSearch = searchQuery.trim().toLocaleLowerCase('pt-BR');
+  const needsTextRuns =
+    shouldRender && (selectableText || normalizedSearch.length > 0);
+
+  useEffect(() => {
+    if (!needsTextRuns) {
+      setTextRuns([]);
+      return;
+    }
+    const controller = new AbortController();
+    void getPageTextRuns({
+      pdf,
+      pageNumber,
+      rotation,
+      signal: controller.signal,
+    })
+      .then((runs) => {
+        if (!controller.signal.aborted) {
+          setTextRuns(runs);
+        }
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) {
+          setTextRuns([]);
+        }
+      });
+    return () => {
+      controller.abort();
+    };
+  }, [pdf, pageNumber, rotation, needsTextRuns]);
+
+  const searchMatchRuns = useMemo(() => {
+    if (!normalizedSearch || textRuns.length === 0) return [];
+    return textRuns.filter((run) =>
+      run.str.toLocaleLowerCase('pt-BR').includes(normalizedSearch),
+    );
+  }, [normalizedSearch, textRuns]);
+
+  const handleTextMouseUp = () => {
+    if (!selectableText || !onTextSelection || !containerRef.current) return;
+    const sel = window.getSelection();
+    if (!sel || sel.rangeCount === 0 || sel.isCollapsed) {
+      return;
+    }
+    const text = sel.toString().replace(/\s+/g, ' ').trim();
+    if (!text) return;
+
+    const range = sel.getRangeAt(0);
+    if (!containerRef.current.contains(range.commonAncestorContainer)) {
+      return;
+    }
+
+    const containerRect = containerRef.current.getBoundingClientRect();
+    const selRect = range.getBoundingClientRect();
+    if (containerRect.width <= 0 || containerRect.height <= 0) return;
+
+    const x = Math.max(
+      0,
+      Math.min(0.98, (selRect.left - containerRect.left) / containerRect.width),
+    );
+    const y = Math.max(
+      0,
+      Math.min(0.98, (selRect.top - containerRect.top) / containerRect.height),
+    );
+    const width = Math.max(
+      0.03,
+      Math.min(1 - x, selRect.width / containerRect.width),
+    );
+    const height = Math.max(
+      0.02,
+      Math.min(1 - y, selRect.height / containerRect.height),
+    );
+
+    onTextSelection({
+      pageNumber,
+      text,
+      pageRelRect: { x, y, width, height },
+    });
+  };
+
   const bg = getPageSurfaceBackground(appearance.mode);
 
   return (
     <div
+      ref={containerRef}
       data-page-number={pageNumber}
       className="relative mx-auto overflow-hidden rounded-sm border shadow-sm"
       style={{
@@ -108,6 +213,60 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
           aria-label={`Página ${pageNumber}`}
           className="block h-full w-full"
         />
+      )}
+
+      {/* Destaques de pesquisa sob demanda */}
+      {shouldRender && searchMatchRuns.length > 0 && (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-0 z-12"
+        >
+          {searchMatchRuns.map((run, idx) => (
+            <div
+              key={`${pageNumber}-sr-${idx}`}
+              data-testid={`search-match-${pageNumber}`}
+              className="absolute rounded-[2px]"
+              style={{
+                left: `${run.xRatio * 100}%`,
+                top: `${run.yTopRatio * 100}%`,
+                width: `${run.widthRatio * 100}%`,
+                height: `${run.heightRatio * 100}%`,
+                backgroundColor: 'rgba(245, 158, 11, 0.34)',
+                outline: '1px solid rgba(217, 119, 6, 0.65)',
+              }}
+            />
+          ))}
+        </div>
+      )}
+
+      {/* Camada transparente selecionável (ativa na CONSULTA e fora de ferramentas de desenho) */}
+      {shouldRender && selectableText && textRuns.length > 0 && (
+        <div
+          data-testid={`pdf-text-layer-${pageNumber}`}
+          onMouseUp={handleTextMouseUp}
+          onPointerDown={(e) => e.stopPropagation()}
+          className="absolute inset-0 z-15 select-text cursor-text overflow-hidden"
+        >
+          {textRuns.map((run, idx) => (
+            <span
+              key={`${pageNumber}-tr-${idx}`}
+              style={{
+                position: 'absolute',
+                left: `${run.xRatio * 100}%`,
+                top: `${run.yTopRatio * 100}%`,
+                width: `${run.widthRatio * 100}%`,
+                height: `${run.heightRatio * 100}%`,
+                fontSize: `${Math.max(6, run.heightRatio * heightPx * 0.85)}px`,
+                lineHeight: 1,
+                color: 'transparent',
+                whiteSpace: 'pre',
+                userSelect: 'text',
+              }}
+            >
+              {run.str}
+            </span>
+          ))}
+        </div>
       )}
     </div>
   );

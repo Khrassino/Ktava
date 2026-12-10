@@ -126,7 +126,11 @@ export async function importPdfFile(
     return { book: existing, alreadyExisted: true };
   }
 
-  const pdf = await openPdfDocument(buffer);
+  if (buffer.byteLength === 0) {
+    throw new Error('O arquivo PDF selecionado está vazio (0 bytes).');
+  }
+
+  const pdf = await openPdfDocument(buffer.slice(0));
   try {
     const pageCount = pdf.numPages;
     let title = cleanBookTitleFromFileName(file.name);

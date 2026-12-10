@@ -5,6 +5,8 @@ import {
   Highlighter,
   Lasso,
   PenTool,
+  Scissors,
+  Type,
   Undo2,
   X,
 } from 'lucide-react';
@@ -62,7 +64,7 @@ export const RadialToolMenu: React.FC<RadialToolMenuProps> = ({
       id: 'highlighter',
       label: 'Marca-texto',
       icon: <Highlighter size={15} strokeWidth={1.75} />,
-      angleDeg: -30,
+      angleDeg: -45,
       active: activeTool === 'highlighter',
       onClick: () => {
         onSelectTool('highlighter');
@@ -73,7 +75,7 @@ export const RadialToolMenu: React.FC<RadialToolMenuProps> = ({
       id: 'eraser',
       label: 'Borracha',
       icon: <Eraser size={15} strokeWidth={1.75} />,
-      angleDeg: 30,
+      angleDeg: 0,
       active:
         activeTool === 'eraser-stroke' || activeTool === 'eraser-area',
       onClick: () => {
@@ -82,10 +84,32 @@ export const RadialToolMenu: React.FC<RadialToolMenuProps> = ({
       },
     },
     {
+      id: 'clip',
+      label: 'Recorte',
+      icon: <Scissors size={15} strokeWidth={1.75} />,
+      angleDeg: 45,
+      active: activeTool === 'clip',
+      onClick: () => {
+        onSelectTool('clip');
+        onClose();
+      },
+    },
+    {
+      id: 'text',
+      label: 'Texto',
+      icon: <Type size={15} strokeWidth={1.75} />,
+      angleDeg: 90,
+      active: activeTool === 'text',
+      onClick: () => {
+        onSelectTool('text');
+        onClose();
+      },
+    },
+    {
       id: 'lasso',
       label: 'Seleção',
       icon: <Lasso size={15} strokeWidth={1.75} />,
-      angleDeg: 90,
+      angleDeg: 135,
       active: activeTool === 'lasso',
       onClick: () => {
         onSelectTool('lasso');
@@ -96,7 +120,7 @@ export const RadialToolMenu: React.FC<RadialToolMenuProps> = ({
       id: 'pan',
       label: 'Mover',
       icon: <Hand size={15} strokeWidth={1.75} />,
-      angleDeg: 150,
+      angleDeg: 180,
       active: activeTool === 'pan',
       onClick: () => {
         onSelectTool('pan');
@@ -107,7 +131,7 @@ export const RadialToolMenu: React.FC<RadialToolMenuProps> = ({
       id: 'undo',
       label: 'Desfazer',
       icon: <Undo2 size={15} strokeWidth={1.75} />,
-      angleDeg: 210,
+      angleDeg: 225,
       disabled: !canUndo,
       onClick: () => {
         onUndo();
@@ -116,7 +140,7 @@ export const RadialToolMenu: React.FC<RadialToolMenuProps> = ({
     },
   ];
 
-  const radius = 64;
+  const radius = 70;
   const clampedX = Math.max(104, Math.min(window.innerWidth - 104, position.x));
   const clampedY = Math.max(104, Math.min(window.innerHeight - 104, position.y));
 

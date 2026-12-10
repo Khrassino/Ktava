@@ -45,6 +45,8 @@ export function createDefaultPenAndMarginSettings(): PenAndMarginSettings {
       line: 'i',
       rect: 'r',
       ellipse: 'o',
+      text: 't',
+      clip: 'c',
     },
   };
 }
@@ -137,6 +139,11 @@ export function createDefaultAppSettings(): AppSettings {
       showLastRead: true,
     },
     penAndMargin: createDefaultPenAndMarginSettings(),
+    splitScreen: {
+      enabled: false,
+      secondaryBookHash: null,
+      splitRatio: 0.5,
+    },
   };
 }
 

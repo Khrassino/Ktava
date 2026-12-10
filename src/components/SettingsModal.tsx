@@ -1,15 +1,23 @@
 import React, { useState } from 'react';
 import {
+  Activity,
   Check,
+  Copy,
   Monitor,
   Palette,
   PenTool,
   RotateCcw,
   SlidersHorizontal,
   SunMoon,
+  Trash2,
   Wrench,
   X,
 } from 'lucide-react';
+import {
+  clearDiagnostics,
+  formatDiagnosticReport,
+  getDiagnostics,
+} from '../core/diagnostics';
 import {
   AUTO_SAVE_INTERVAL_OPTIONS,
   resolveCursorColors,
@@ -36,6 +44,7 @@ import type {
   PressureCurveMode,
   ReaderToolbarItemId,
   UiDensity,
+  WorkspaceSessionState,
 } from '../types/ktava';
 import {
   DRAWING_CURSOR_STYLE_OPTIONS,
@@ -46,11 +55,18 @@ interface SettingsModalProps {
   isOpen: boolean;
   onClose: () => void;
   settings: AppSettings;
+  session?: WorkspaceSessionState;
   onUpdateSettings: (next: AppSettings) => void;
   onOpenPenTest: () => void;
 }
 
-type SettingsTab = 'tema' | 'pagina' | 'caneta' | 'interface' | 'barra';
+type SettingsTab =
+  | 'tema'
+  | 'pagina'
+  | 'caneta'
+  | 'interface'
+  | 'barra'
+  | 'diagnostico';
 
 const PAGE_APPEARANCE_OPTIONS: Array<{
   id: PageAppearance;
@@ -93,10 +109,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   isOpen,
   onClose,
   settings,
+  session,
   onUpdateSettings,
   onOpenPenTest,
 }) => {
   const [activeTab, setActiveTab] = useState<SettingsTab>('tema');
+  const [diagVersion, setDiagVersion] = useState(0);
+  const [copiedDiag, setCopiedDiag] = useState(false);
 
   if (!isOpen) return null;
 
@@ -174,6 +193,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     { id: 'caneta', label: 'Caneta e margens', icon: <PenTool size={15} strokeWidth={1.75} /> },
     { id: 'interface', label: 'Interface e capas', icon: <SlidersHorizontal size={15} strokeWidth={1.75} /> },
     { id: 'barra', label: 'Barra do leitor', icon: <Wrench size={15} strokeWidth={1.75} /> },
+    { id: 'diagnostico', label: 'Diagnóstico', icon: <Activity size={15} strokeWidth={1.75} /> },
   ];
 
   return (
@@ -980,6 +1000,28 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     />
                   </label>
 
+                  <label className="flex flex-col gap-1.5 text-xs">
+                    <div className="flex justify-between">
+                      <span style={{ color: 'var(--kt-text-muted)' }}>
+                        Tamanho da borracha (ponteiro em círculo tracejado)
+                      </span>
+                      <span className="font-mono-tabular">
+                        {settings.penAndMargin.eraserRadius}px
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={4}
+                      max={44}
+                      step={2}
+                      value={settings.penAndMargin.eraserRadius}
+                      onChange={(e) =>
+                        updatePenAndMargin({ eraserRadius: Number(e.target.value) })
+                      }
+                      className="accent-[var(--kt-accent)]"
+                    />
+                  </label>
+
                   <label className="flex cursor-pointer items-center justify-between gap-4">
                     <div>
                       <div className="text-sm font-medium">Usar inclinação da caneta</div>
@@ -1092,6 +1134,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       { key: 'highlighter', label: 'Marca-texto' },
                       { key: 'eraser', label: 'Borracha' },
                       { key: 'lasso', label: 'Laço' },
+                      { key: 'text', label: 'Bloco de texto' },
+                      { key: 'clip', label: 'Recorte' },
                       { key: 'pan', label: 'Mover' },
                       { key: 'line', label: 'Linha' },
                       { key: 'rect', label: 'Retângulo' },
@@ -1274,6 +1318,118 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </div>
               </section>
             )}
+
+            {activeTab === 'diagnostico' && (() => {
+              void diagVersion;
+              const entries = getDiagnostics();
+              return (
+                <section className="space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-sm font-semibold">
+                        Diagnóstico local e sessão
+                      </h3>
+                      <p className="text-xs" style={{ color: 'var(--kt-text-muted)' }}>
+                        Registro salvo apenas neste dispositivo com erros, falhas de armazenamento e recarregamentos inesperados.
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const text = formatDiagnosticReport({ session });
+                          void navigator.clipboard?.writeText(text).then(() => {
+                            setCopiedDiag(true);
+                            window.setTimeout(() => setCopiedDiag(false), 2500);
+                          });
+                        }}
+                        className="flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium kt-transition"
+                        style={{
+                          borderColor: 'var(--kt-accent)',
+                          backgroundColor: 'var(--kt-surface-elevated)',
+                          color: 'var(--kt-text)',
+                        }}
+                      >
+                        {copiedDiag ? <Check size={13} /> : <Copy size={13} />}
+                        <span>
+                          {copiedDiag ? 'Relatório copiado' : 'Copiar relatório'}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          clearDiagnostics();
+                          setDiagVersion((v) => v + 1);
+                        }}
+                        className="flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium kt-transition hover:opacity-80"
+                        style={{
+                          borderColor: 'var(--kt-border)',
+                          color: 'var(--kt-text-muted)',
+                        }}
+                      >
+                        <Trash2 size={13} />
+                        <span>Limpar registro</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {session && (
+                    <div
+                      className="rounded-lg border px-3.5 py-2.5 text-xs"
+                      style={{
+                        borderColor: 'var(--kt-border)',
+                        backgroundColor: 'var(--kt-surface-elevated)',
+                      }}
+                    >
+                      <span className="font-medium">Sessão atual:</span>{' '}
+                      <span>
+                        {session.view === 'reader' ? 'Leitor' : 'Biblioteca'} ·{' '}
+                        {session.tabs.length} aba(s) · papel esquerdo{' '}
+                        {session.studyPaneSide === 'left' ? 'Estudo' : 'Consulta'}
+                      </span>
+                    </div>
+                  )}
+
+                  {entries.length === 0 ? (
+                    <div
+                      className="rounded-lg border px-4 py-6 text-center text-xs"
+                      style={{
+                        borderColor: 'var(--kt-border)',
+                        color: 'var(--kt-text-muted)',
+                      }}
+                    >
+                      Nenhum erro ou recarregamento inesperado registrado localmente.
+                    </div>
+                  ) : (
+                    <div className="space-y-2">
+                      {entries.map((entry) => (
+                        <div
+                          key={entry.id}
+                          className="rounded-lg border px-3 py-2 text-xs"
+                          style={{
+                            borderColor: 'var(--kt-border)',
+                            backgroundColor: 'var(--kt-surface-elevated)',
+                          }}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-mono text-[11px] font-semibold">
+                              {entry.kind}
+                            </span>
+                            <span
+                              className="font-mono text-[10px]"
+                              style={{ color: 'var(--kt-text-muted)' }}
+                            >
+                              {new Date(entry.timestamp).toLocaleString('pt-BR')}
+                            </span>
+                          </div>
+                          <p className="mt-1 break-words">{entry.message}</p>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </section>
+              );
+            })()}
           </div>
         </div>
       </div>

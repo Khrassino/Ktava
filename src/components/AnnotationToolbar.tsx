@@ -11,9 +11,11 @@ import {
   PenTool,
   Redo2,
   Save,
+  Scissors,
   Sliders,
   Square,
   Trash2,
+  Type,
   Undo2,
   X,
 } from 'lucide-react';
@@ -118,12 +120,14 @@ export const AnnotationToolbar: React.FC<AnnotationToolbarProps> = ({
   onOverlayOpenChange,
 }) => {
   const [editingPresetIdx, setEditingPresetIdx] = useState<0 | 1 | 2 | null>(null);
+  const [showEraserPopover, setShowEraserPopover] = useState(false);
   const [showMarginPopover, setShowMarginPopover] = useState(false);
   const [showCursorPopover, setShowCursorPopover] = useState(false);
   const [showSavePopover, setShowSavePopover] = useState(false);
 
   const anyPopoverOpen =
     editingPresetIdx !== null ||
+    showEraserPopover ||
     showMarginPopover ||
     showCursorPopover ||
     showSavePopover;
@@ -134,6 +138,7 @@ export const AnnotationToolbar: React.FC<AnnotationToolbarProps> = ({
 
   const closeAllPopovers = () => {
     setEditingPresetIdx(null);
+    setShowEraserPopover(false);
     setShowMarginPopover(false);
     setShowCursorPopover(false);
     setShowSavePopover(false);
@@ -198,6 +203,7 @@ export const AnnotationToolbar: React.FC<AnnotationToolbarProps> = ({
                 key={preset.id}
                 type="button"
                 onClick={() => {
+                  setShowEraserPopover(false);
                   setShowMarginPopover(false);
                   setShowCursorPopover(false);
                   setShowSavePopover(false);
@@ -317,7 +323,7 @@ export const AnnotationToolbar: React.FC<AnnotationToolbarProps> = ({
           style={getLightButtonStyle(activeTool === 'highlighter')}
         >
           <Highlighter size={13} strokeWidth={1.75} />
-          <span className="hidden lg:inline">Marca-texto</span>
+          <span className="hidden xl:inline">Marca-texto</span>
         </button>
 
         <span className="mx-0.5 h-4 w-px shrink-0" style={{ backgroundColor: 'var(--kt-border)' }} />
@@ -361,11 +367,11 @@ export const AnnotationToolbar: React.FC<AnnotationToolbarProps> = ({
 
         <span className="mx-0.5 h-4 w-px shrink-0" style={{ backgroundColor: 'var(--kt-border)' }} />
 
-        {/* Borracha: por traço ou por área (mesma paleta clara) */}
+        {/* Borracha: por traço ou por área + tamanho variável */}
         <div
           role="group"
           aria-label="Borracha"
-          className="flex h-7 shrink-0 items-center overflow-hidden rounded-md border"
+          className="relative flex h-7 shrink-0 items-center rounded-md border"
           style={{
             borderColor: isEraser ? 'var(--kt-accent)' : 'var(--kt-border)',
             backgroundColor: 'transparent',
@@ -373,10 +379,21 @@ export const AnnotationToolbar: React.FC<AnnotationToolbarProps> = ({
         >
           <button
             type="button"
-            onClick={() => onSelectTool('eraser-stroke')}
+            onClick={() => {
+              setEditingPresetIdx(null);
+              setShowMarginPopover(false);
+              setShowCursorPopover(false);
+              setShowSavePopover(false);
+              if (activeTool === 'eraser-stroke') {
+                setShowEraserPopover((v) => !v);
+              } else {
+                onSelectTool('eraser-stroke');
+                setShowEraserPopover(false);
+              }
+            }}
             aria-pressed={activeTool === 'eraser-stroke'}
             title={`Borracha por traço (${penSettings.shortcuts.eraser.toUpperCase()})`}
-            className="flex h-full items-center gap-1 px-2 text-xs font-medium whitespace-nowrap kt-transition"
+            className="flex h-full items-center gap-1 rounded-l-[5px] px-2 text-xs font-medium whitespace-nowrap kt-transition"
             style={{
               backgroundColor:
                 activeTool === 'eraser-stroke'
@@ -390,7 +407,18 @@ export const AnnotationToolbar: React.FC<AnnotationToolbarProps> = ({
           <span className="h-3.5 w-px shrink-0" style={{ backgroundColor: 'var(--kt-border)' }} />
           <button
             type="button"
-            onClick={() => onSelectTool('eraser-area')}
+            onClick={() => {
+              setEditingPresetIdx(null);
+              setShowMarginPopover(false);
+              setShowCursorPopover(false);
+              setShowSavePopover(false);
+              if (activeTool === 'eraser-area') {
+                setShowEraserPopover((v) => !v);
+              } else {
+                onSelectTool('eraser-area');
+                setShowEraserPopover(false);
+              }
+            }}
             aria-pressed={activeTool === 'eraser-area'}
             title="Borracha por área"
             className="flex h-full items-center px-2 text-xs font-medium whitespace-nowrap kt-transition"
@@ -403,9 +431,157 @@ export const AnnotationToolbar: React.FC<AnnotationToolbarProps> = ({
           >
             Área
           </button>
+          <span className="h-3.5 w-px shrink-0" style={{ backgroundColor: 'var(--kt-border)' }} />
+          <button
+            type="button"
+            onClick={() => {
+              setEditingPresetIdx(null);
+              setShowMarginPopover(false);
+              setShowCursorPopover(false);
+              setShowSavePopover(false);
+              if (!isEraser) {
+                onSelectTool('eraser-stroke');
+              }
+              setShowEraserPopover((v) => !v);
+            }}
+            aria-expanded={showEraserPopover}
+            aria-label="Tamanho da borracha"
+            title={`Tamanho da borracha (${penSettings.eraserRadius}px)`}
+            className="flex h-full items-center rounded-r-[5px] px-1.5 font-mono-tabular text-[11px] font-medium whitespace-nowrap kt-transition"
+            style={{
+              color: showEraserPopover ? 'var(--kt-text)' : 'var(--kt-text-muted)',
+              backgroundColor: showEraserPopover
+                ? 'color-mix(in srgb, var(--kt-accent) 16%, transparent)'
+                : 'transparent',
+            }}
+          >
+            {penSettings.eraserRadius}px
+          </button>
+
+          {showEraserPopover && (
+            <div
+              className="absolute top-full left-0 z-50 mt-1.5 w-64 cursor-default space-y-3 rounded-xl border p-3.5 shadow-xl"
+              style={{
+                backgroundColor: 'var(--kt-surface)',
+                borderColor: 'var(--kt-border)',
+              }}
+            >
+              <div className="flex items-center justify-between text-xs font-semibold">
+                <span>Tamanho da borracha</span>
+                <button
+                  type="button"
+                  onClick={() => setShowEraserPopover(false)}
+                  aria-label="Fechar tamanho da borracha"
+                >
+                  <X size={13} />
+                </button>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2">
+                <div
+                  className="flex h-20 items-center justify-center overflow-hidden rounded-lg border"
+                  style={{ backgroundColor: '#FFFFFF', borderColor: 'var(--kt-border)' }}
+                >
+                  <DrawingCursorSvg
+                    variant="eraser"
+                    cursorStyle={penSettings.cursor.style}
+                    size={Math.min(68, penSettings.eraserRadius * 2)}
+                    thickness={penSettings.cursor.thickness}
+                    fg={lightPreviewCursor.fg}
+                    halo={lightPreviewCursor.halo}
+                  />
+                </div>
+                <div
+                  className="flex h-20 items-center justify-center overflow-hidden rounded-lg border"
+                  style={{ backgroundColor: '#1A1A1D', borderColor: 'var(--kt-border)' }}
+                >
+                  <DrawingCursorSvg
+                    variant="eraser"
+                    cursorStyle={penSettings.cursor.style}
+                    size={Math.min(68, penSettings.eraserRadius * 2)}
+                    thickness={penSettings.cursor.thickness}
+                    fg={darkPreviewCursor.fg}
+                    halo={darkPreviewCursor.halo}
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-4 gap-1.5">
+                {[8, 14, 24, 36].map((radius) => {
+                  const active = penSettings.eraserRadius === radius;
+                  return (
+                    <button
+                      key={radius}
+                      type="button"
+                      onClick={() => onUpdatePenSettings({ eraserRadius: radius })}
+                      aria-pressed={active}
+                      className="rounded-md border py-1 font-mono-tabular text-[11px] font-medium"
+                      style={{
+                        borderColor: active
+                          ? 'var(--kt-accent)'
+                          : 'var(--kt-border)',
+                        backgroundColor: active
+                          ? 'var(--kt-surface-elevated)'
+                          : 'transparent',
+                      }}
+                    >
+                      {radius}px
+                    </button>
+                  );
+                })}
+              </div>
+
+              <label className="block space-y-1 text-xs">
+                <div className="flex justify-between">
+                  <span style={{ color: 'var(--kt-text-muted)' }}>Raio</span>
+                  <span className="font-mono-tabular">
+                    {penSettings.eraserRadius}px
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  aria-label="Raio da borracha"
+                  min={4}
+                  max={44}
+                  step={2}
+                  value={penSettings.eraserRadius}
+                  onChange={(e) =>
+                    onUpdatePenSettings({ eraserRadius: Number(e.target.value) })
+                  }
+                  className="w-full accent-[var(--kt-accent)]"
+                />
+              </label>
+            </div>
+          )}
         </div>
 
-        {/* Laço e Mover */}
+        {/* Texto, Recorte, Laço e Mover */}
+        <button
+          type="button"
+          onClick={() => onSelectTool('text')}
+          aria-pressed={activeTool === 'text'}
+          aria-label="Texto"
+          title={`Bloco de texto na margem (${penSettings.shortcuts.text.toUpperCase()})`}
+          className={COMPACT_BTN_CLASS}
+          style={getLightButtonStyle(activeTool === 'text')}
+        >
+          <Type size={13} strokeWidth={1.75} />
+          <span className="hidden xl:inline">Texto</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => onSelectTool('clip')}
+          aria-pressed={activeTool === 'clip'}
+          aria-label="Recorte"
+          title={`Recorte e marcação de trecho (${penSettings.shortcuts.clip.toUpperCase()})`}
+          className={COMPACT_BTN_CLASS}
+          style={getLightButtonStyle(activeTool === 'clip')}
+        >
+          <Scissors size={13} strokeWidth={1.75} />
+          <span className="hidden xl:inline">Recorte</span>
+        </button>
+
         <button
           type="button"
           onClick={() => onSelectTool('lasso')}
@@ -415,7 +591,7 @@ export const AnnotationToolbar: React.FC<AnnotationToolbarProps> = ({
           style={getLightButtonStyle(activeTool === 'lasso')}
         >
           <Lasso size={13} strokeWidth={1.75} />
-          <span className="hidden lg:inline">Laço</span>
+          <span className="hidden xl:inline">Laço</span>
         </button>
 
         {hasSelection && (
@@ -443,7 +619,7 @@ export const AnnotationToolbar: React.FC<AnnotationToolbarProps> = ({
           style={getLightButtonStyle(activeTool === 'pan')}
         >
           <Hand size={13} strokeWidth={1.75} />
-          <span className="hidden lg:inline">Mover</span>
+          <span className="hidden xl:inline">Mover</span>
         </button>
 
         <span className="mx-0.5 h-4 w-px shrink-0" style={{ backgroundColor: 'var(--kt-border)' }} />
@@ -481,6 +657,7 @@ export const AnnotationToolbar: React.FC<AnnotationToolbarProps> = ({
             type="button"
             onClick={() => {
               setEditingPresetIdx(null);
+              setShowEraserPopover(false);
               setShowMarginPopover(false);
               setShowSavePopover(false);
               setShowCursorPopover((v) => !v);
@@ -669,6 +846,7 @@ export const AnnotationToolbar: React.FC<AnnotationToolbarProps> = ({
             type="button"
             onClick={() => {
               setEditingPresetIdx(null);
+              setShowEraserPopover(false);
               setShowCursorPopover(false);
               setShowSavePopover(false);
               setShowMarginPopover((v) => !v);
@@ -889,7 +1067,7 @@ export const AnnotationToolbar: React.FC<AnnotationToolbarProps> = ({
           style={getLightButtonStyle(false)}
         >
           <PenTool size={13} strokeWidth={1.75} />
-          <span className="hidden lg:inline">Testar caneta</span>
+          <span className="hidden xl:inline">Testar caneta</span>
         </button>
 
         {/* Ícone discreto de salvamento automático e configuração de intervalo */}
@@ -898,6 +1076,7 @@ export const AnnotationToolbar: React.FC<AnnotationToolbarProps> = ({
             type="button"
             onClick={() => {
               setEditingPresetIdx(null);
+              setShowEraserPopover(false);
               setShowMarginPopover(false);
               setShowCursorPopover(false);
               setShowSavePopover((v) => !v);
