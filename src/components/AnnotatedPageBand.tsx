@@ -530,11 +530,16 @@ export const AnnotatedPageBand: React.FC<AnnotatedPageBandProps> = ({
     return { minX, minY, maxX, maxY };
   }, [pageAnnotation.strokes, selectedStrokeIds, layout]);
 
-  // Redesenha traços salvos quando estiverem na janela visível e libera fora dela
+  // Redesenha traços salvos quando estiverem na janela visível e evita alocar canvas em páginas vazias
   useEffect(() => {
     const canvas = staticCanvasRef.current;
     if (!canvas) return;
-    if (!shouldRender || !showStrokes) {
+    const hasDrawableStatic =
+      shouldRender &&
+      showStrokes &&
+      (pageAnnotation.strokes.length > 0 || Boolean(selectionBounds));
+
+    if (!hasDrawableStatic) {
       canvas.width = 0;
       canvas.height = 0;
       return;
@@ -588,6 +593,11 @@ export const AnnotatedPageBand: React.FC<AnnotatedPageBandProps> = ({
       }
       ctx.restore();
     }
+
+    return () => {
+      canvas.width = 0;
+      canvas.height = 0;
+    };
   }, [
     shouldRender,
     showStrokes,
@@ -642,6 +652,10 @@ export const AnnotatedPageBand: React.FC<AnnotatedPageBandProps> = ({
       live.width = 0;
       live.height = 0;
     }
+    return () => {
+      live.width = 0;
+      live.height = 0;
+    };
   }, [shouldRender, needsLiveCanvas, totalBandWidth, pageHeightPx]);
 
   // Estado mutável de interação ao vivo (zero re-render React durante traço a 240Hz)

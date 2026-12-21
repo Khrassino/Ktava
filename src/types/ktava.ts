@@ -35,6 +35,12 @@ export type ReaderToolbarItemId =
   | 'annotate'
   | 'fullscreen';
 
+export type AnnotationToolbarLayout =
+  | 'classica'
+  | 'organizada'
+  | 'minimalista'
+  | 'contextual';
+
 export type PdfStorageMode = 'fs-handle' | 'opfs' | 'idb';
 
 export type MarginPattern = 'liso' | 'pautado' | 'pontilhado' | 'quadriculado';
@@ -160,10 +166,13 @@ export interface AppSettings {
   animationIntensity: AnimationIntensity;
   pageAppearance: PageAppearanceConfig;
   toolbarItems: ReaderToolbarItemId[];
+  annotationToolbarLayout?: AnnotationToolbarLayout;
   homeSections: HomeSectionConfig[];
   homeCardVisibility: HomeCardVisibility;
   penAndMargin: PenAndMarginSettings;
   splitScreen?: SplitScreenSettings;
+  lastBackupAt?: number | null;
+  backupReminderDismissedAt?: number | null;
 }
 
 export interface CollectionRecord {
@@ -187,14 +196,24 @@ export interface BookReadingState {
   pageAppearanceOverride?: PageAppearanceConfig;
 }
 
+export type NotebookVariant =
+  | 'couro'
+  | 'espiral'
+  | 'elastico'
+  | 'tecido'
+  | 'xadrez'
+  | 'ondas';
+
 export interface BookRecord {
   contentHash: string;
   title: string;
+  author?: string;
   fileName: string;
   fileSize: number;
   pageCount: number;
   coverDataUrl: string | null;
   coverPage: number;
+  notebookVariant?: NotebookVariant;
   isFavorite: boolean;
   isPinned: boolean;
   collectionIds: string[];
@@ -203,6 +222,20 @@ export interface BookRecord {
   openCount: number;
   storageMode: PdfStorageMode;
   readingState: BookReadingState;
+  pageNumberRules?: PageNumberOffsetRule[];
+  manualOutlineItems?: ManualOutlineItem[];
+  outlineRenames?: Record<string, string>;
+}
+
+export interface BookAnnotationSummary {
+  annotatedPagesCount: number;
+  strokesCount: number;
+  blocksCount: number;
+  anchorsCount: number;
+  linksCount: number;
+  totalCount: number;
+  sampleColors: string[];
+  firstAnnotatedPage: number | null;
 }
 
 // ============================================================================
@@ -304,6 +337,23 @@ export interface PageNumberOffsetRule {
   pdfStartPage: number;
   printedStartNumber: number;
   prefix?: string;
+}
+
+export interface OutlineNode {
+  id: string;
+  title: string;
+  pageNumber: number | null;
+  isManual?: boolean;
+  parentId?: string | null;
+  children: OutlineNode[];
+}
+
+export interface ManualOutlineItem {
+  id: string;
+  title: string;
+  pageNumber: number;
+  parentId?: string | null;
+  createdAt: number;
 }
 
 export interface SearchIndexPageRecord {

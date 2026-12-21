@@ -115,20 +115,51 @@ export function normalizeWorkspaceSession(
 export function openBookInStudy(
   session: WorkspaceSessionState,
   book: BookRecord,
+  initialPage?: number,
 ): WorkspaceSessionState {
+  const clampedInitialPage =
+    typeof initialPage === 'number' && Number.isFinite(initialPage)
+      ? Math.max(1, Math.min(Math.max(1, book.pageCount), Math.round(initialPage)))
+      : undefined;
+
+  const withOptionalPage = (state: BookReadingState): BookReadingState =>
+    clampedInitialPage !== undefined
+      ? { ...state, currentPage: clampedInitialPage, scrollTopRatio: 0 }
+      : state;
+
   const existing = findPrimaryTabForBook(session.tabs, book.contentHash);
   if (existing) {
     if (existing.id === session.referenceTabId) {
       // Se o livro já estiver na CONSULTA e outro estiver em ESTUDO, troca com segurança ou cria aba separada
       const otherTabs = session.tabs.filter((t) => t.id !== existing.id);
       if (otherTabs.length > 0 && session.studyTabId) {
-        return swapStudyAndReferenceRoles(session);
+        const swapped = swapStudyAndReferenceRoles(session);
+        if (clampedInitialPage === undefined) return swapped;
+        return {
+          ...swapped,
+          tabReadingStates: {
+            ...swapped.tabReadingStates,
+            [existing.id]: withOptionalPage(
+              cloneReadingState(
+                swapped.tabReadingStates[existing.id] ?? book.readingState,
+              ),
+            ),
+          },
+        };
       }
       return {
         ...session,
         view: 'reader',
         studyTabId: existing.id,
         referenceTabId: null,
+        tabReadingStates: {
+          ...session.tabReadingStates,
+          [existing.id]: withOptionalPage(
+            cloneReadingState(
+              session.tabReadingStates[existing.id] ?? book.readingState,
+            ),
+          ),
+        },
         updatedAt: Date.now(),
       };
     }
@@ -138,8 +169,10 @@ export function openBookInStudy(
       studyTabId: existing.id,
       tabReadingStates: {
         ...session.tabReadingStates,
-        [existing.id]: cloneReadingState(
-          session.tabReadingStates[existing.id] ?? book.readingState,
+        [existing.id]: withOptionalPage(
+          cloneReadingState(
+            session.tabReadingStates[existing.id] ?? book.readingState,
+          ),
         ),
       },
       updatedAt: Date.now(),
@@ -159,7 +192,7 @@ export function openBookInStudy(
     studyTabId: tabId,
     tabReadingStates: {
       ...session.tabReadingStates,
-      [tabId]: cloneReadingState(book.readingState),
+      [tabId]: withOptionalPage(cloneReadingState(book.readingState)),
     },
     updatedAt: Date.now(),
   };

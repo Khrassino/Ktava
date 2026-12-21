@@ -6,8 +6,57 @@ import {defineConfig} from 'vite';
 import {VitePWA} from 'vite-plugin-pwa';
 
 export default defineConfig(() => {
+  const ensurePdfJsWorkerFile = () => {
+    const src = path.resolve(
+      __dirname,
+      'node_modules/pdfjs-dist/build/pdf.worker.min.mjs',
+    );
+    const destDir = path.resolve(__dirname, 'public/pdfjs');
+    const dest = path.resolve(destDir, 'pdf.worker.min.mjs');
+    if (!fs.existsSync(src)) return;
+    if (!fs.existsSync(destDir)) {
+      fs.mkdirSync(destDir, {recursive: true});
+    }
+    const needsCopy =
+      !fs.existsSync(dest) ||
+      fs.statSync(dest).size !== fs.statSync(src).size;
+    if (needsCopy) {
+      fs.copyFileSync(src, dest);
+    }
+  };
+
   return {
     plugins: [
+      {
+        name: 'ensure-pdfjs-worker',
+        buildStart() {
+          ensurePdfJsWorkerFile();
+        },
+        configureServer(server) {
+          ensurePdfJsWorkerFile();
+          const workerFile = path.resolve(
+            __dirname,
+            'node_modules/pdfjs-dist/build/pdf.worker.min.mjs',
+          );
+          server.middlewares.use((req, res, next) => {
+            const urlPath = (req.url ?? '').split('?')[0];
+            if (urlPath === '/pdfjs/pdf.worker.min.mjs' && fs.existsSync(workerFile)) {
+              const stat = fs.statSync(workerFile);
+              res.setHeader('Content-Type', 'text/javascript; charset=utf-8');
+              res.setHeader('Cache-Control', 'no-cache');
+              res.setHeader('Content-Length', String(stat.size));
+              if (req.method === 'HEAD') {
+                res.statusCode = 200;
+                res.end();
+                return;
+              }
+              fs.createReadStream(workerFile).pipe(res);
+              return;
+            }
+            next();
+          });
+        },
+      },
       react(),
       tailwindcss(),
       VitePWA({
@@ -53,8 +102,11 @@ export default defineConfig(() => {
           ],
         },
         workbox: {
-          globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2,mjs}'],
-          maximumFileSizeToCacheInBytes: 6 * 1024 * 1024,
+          globPatterns: [
+            '**/*.{js,css,html,ico,png,svg,woff,woff2,mjs,bcmap,pfb,ttf}',
+          ],
+          maximumFileSizeToCacheInBytes: 10 * 1024 * 1024,
+          navigateFallback: '/index.html',
           runtimeCaching: [
             {
               urlPattern: /^\/pdfjs\/.*/i,
@@ -62,7 +114,7 @@ export default defineConfig(() => {
               options: {
                 cacheName: 'ktava-pdfjs-assets',
                 expiration: {
-                  maxEntries: 300,
+                  maxEntries: 400,
                   maxAgeSeconds: 60 * 60 * 24 * 365,
                 },
                 cacheableResponse: {
@@ -100,6 +152,9 @@ export default defineConfig(() => {
       alias: {
         '@': path.resolve(__dirname, '.'),
       },
+    },
+    worker: {
+      format: 'es' as const,
     },
     server: {
       // HMR is disabled in AI Studio via DISABLE_HMR env var.

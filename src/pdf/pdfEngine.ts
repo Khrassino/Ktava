@@ -1,12 +1,17 @@
 import * as pdfjsLib from 'pdfjs-dist';
-import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import type { PDFDocumentProxy, PDFPageProxy, RenderTask } from 'pdfjs-dist';
 import { computePageCanvasFilter } from '../core/themes';
 import { rotateNormalizedPoint } from '../core/annotations';
 import { isPixelDataBlank } from '../core/hash';
-import type { PageAppearanceConfig } from '../types/ktava';
+import {
+  assemblePdfTextItems,
+  extractSearchExcerpt,
+  sanitizeOutlineTitle,
+  type PdfRawTextItem,
+} from '../core/textNormalization';
+import type { OutlineNode, PageAppearanceConfig } from '../types/ktava';
 
-pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
+pdfjsLib.GlobalWorkerOptions.workerSrc = '/pdfjs/pdf.worker.min.mjs';
 
 export type PdfDocument = PDFDocumentProxy;
 
@@ -624,37 +629,52 @@ export async function getPageTextRuns(params: {
 export interface PdfSearchMatch {
   pageNumber: number;
   snippet: string;
+  before: string;
+  match: string;
+  after: string;
+  isRtl: boolean;
+}
+
+export interface PdfSearchResponse {
+  matches: PdfSearchMatch[];
+  emptyTextPagesCount: number;
+  totalPagesScanned: number;
 }
 
 export async function searchPdfDocumentText(
   pdf: PDFDocumentProxy,
   query: string,
   signal?: AbortSignal,
-): Promise<PdfSearchMatch[]> {
-  const clean = query.trim().toLocaleLowerCase('pt-BR');
-  if (!clean) return [];
+): Promise<PdfSearchResponse> {
+  if (!query.trim()) {
+    return { matches: [], emptyTextPagesCount: 0, totalPagesScanned: 0 };
+  }
 
   const matches: PdfSearchMatch[] = [];
+  let emptyTextPagesCount = 0;
+  let totalPagesScanned = 0;
+
   for (let p = 1; p <= pdf.numPages; p++) {
     if (signal?.aborted) break;
     const page = await pdf.getPage(p);
     try {
       const content = await page.getTextContent();
-      const rawText = content.items
-        .map((it) => ('str' in it && typeof it.str === 'string' ? it.str : ''))
-        .join(' ')
-        .replace(/\s+/g, ' ')
-        .trim();
-      const lower = rawText.toLocaleLowerCase('pt-BR');
-      const idx = lower.indexOf(clean);
-      if (idx !== -1) {
-        const start = Math.max(0, idx - 32);
-        const end = Math.min(rawText.length, idx + clean.length + 48);
-        const snippet =
-          (start > 0 ? '…' : '') +
-          rawText.slice(start, end).trim() +
-          (end < rawText.length ? '…' : '');
-        matches.push({ pageNumber: p, snippet });
+      totalPagesScanned++;
+      const rawText = assemblePdfTextItems(content.items as PdfRawTextItem[]);
+      if (!rawText) {
+        emptyTextPagesCount++;
+        continue;
+      }
+      const hit = extractSearchExcerpt(rawText, query);
+      if (hit) {
+        matches.push({
+          pageNumber: p,
+          snippet: hit.snippet,
+          before: hit.before,
+          match: hit.match,
+          after: hit.after,
+          isRtl: hit.isRtl,
+        });
       }
     } finally {
       try {
@@ -664,6 +684,79 @@ export async function searchPdfDocumentText(
       }
     }
   }
-  return matches;
+  return { matches, emptyTextPagesCount, totalPagesScanned };
+}
+
+/**
+ * Extrai o sumário (marcadores) embutido no PDF usando pdf.getOutline(),
+ * resolvendo destinos para número de página 1-based e tolerando codificações diversas.
+ */
+export async function extractPdfOutline(
+  pdf: PDFDocumentProxy,
+  signal?: AbortSignal,
+): Promise<OutlineNode[]> {
+  try {
+    const rawOutline = await pdf.getOutline();
+    if (!rawOutline || rawOutline.length === 0 || signal?.aborted) {
+      return [];
+    }
+
+    const resolveDestPage = async (dest: unknown): Promise<number | null> => {
+      try {
+        let resolvedDest = dest;
+        if (typeof resolvedDest === 'string') {
+          resolvedDest = await pdf.getDestination(resolvedDest);
+        }
+        if (Array.isArray(resolvedDest) && resolvedDest.length > 0) {
+          const ref = resolvedDest[0];
+          if (typeof ref === 'number' && Number.isFinite(ref)) {
+            return Math.max(1, Math.min(pdf.numPages, Math.floor(ref) + 1));
+          }
+          if (typeof ref === 'object' && ref !== null) {
+            const pageIdx = await pdf.getPageIndex(
+              ref as Parameters<PDFDocumentProxy['getPageIndex']>[0],
+            );
+            if (Number.isFinite(pageIdx)) {
+              return Math.max(1, Math.min(pdf.numPages, pageIdx + 1));
+            }
+          }
+        }
+      } catch {
+        // Destino inválido ou externo ignorado sem derrubar o sumário
+      }
+      return null;
+    };
+
+    const convertLevel = async (
+      items: NonNullable<Awaited<ReturnType<PDFDocumentProxy['getOutline']>>>,
+      pathPrefix: string,
+    ): Promise<OutlineNode[]> => {
+      const result: OutlineNode[] = [];
+      for (let i = 0; i < items.length; i++) {
+        if (signal?.aborted) break;
+        const rawItem = items[i];
+        const nodeId = pathPrefix ? `${pathPrefix}.${i}` : `pdf:${i}`;
+        const pageNumber = rawItem.dest
+          ? await resolveDestPage(rawItem.dest)
+          : null;
+        const children =
+          Array.isArray(rawItem.items) && rawItem.items.length > 0
+            ? await convertLevel(rawItem.items, nodeId)
+            : [];
+        result.push({
+          id: nodeId,
+          title: sanitizeOutlineTitle(rawItem.title),
+          pageNumber,
+          isManual: false,
+          children,
+        });
+      }
+      return result;
+    };
+
+    return await convertLevel(rawOutline, '');
+  } catch {
+    return [];
+  }
 }
 

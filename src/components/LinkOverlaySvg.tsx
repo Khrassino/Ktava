@@ -107,7 +107,9 @@ export const LinkOverlaySvg: React.FC<LinkOverlaySvgProps> = ({
     const stageEl = stageRef.current;
     if (!stageEl) return;
 
+    let rafId: number | null = null;
     const measure = () => {
+      rafId = null;
       const stageRect = stageEl.getBoundingClientRect();
       const scrollEl = scrollContainerRef?.current;
       const vpRect = scrollEl?.getBoundingClientRect() ?? null;
@@ -121,7 +123,9 @@ export const LinkOverlaySvg: React.FC<LinkOverlaySvgProps> = ({
         : null;
 
       const bandOffsets: Record<number, { left: number; top: number }> = {};
-      const bandEls = stageEl.querySelectorAll<HTMLElement>('[data-band-page]');
+      const bandEls = stageEl.querySelectorAll<HTMLElement>(
+        '[data-band-page]:not([data-placeholder-page])',
+      );
       for (const el of bandEls) {
         const pNum = Number(el.dataset.bandPage);
         if (!Number.isFinite(pNum) || pNum <= 0) continue;
@@ -141,14 +145,22 @@ export const LinkOverlaySvg: React.FC<LinkOverlaySvgProps> = ({
       });
     };
 
+    const scheduleMeasure = () => {
+      if (rafId !== null) return;
+      rafId = window.requestAnimationFrame(measure);
+    };
+
     measure();
-    const ro = new ResizeObserver(measure);
+    const ro = new ResizeObserver(scheduleMeasure);
     ro.observe(stageEl);
     const scrollEl = scrollContainerRef?.current;
-    scrollEl?.addEventListener('scroll', measure, { passive: true });
+    scrollEl?.addEventListener('scroll', scheduleMeasure, { passive: true });
     return () => {
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+      }
       ro.disconnect();
-      scrollEl?.removeEventListener('scroll', measure);
+      scrollEl?.removeEventListener('scroll', scheduleMeasure);
     };
   }, [stageRef, scrollContainerRef, layoutVersionKey, links.length]);
 

@@ -1,15 +1,20 @@
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   Activity,
+  Archive,
   Check,
   Copy,
+  HardDrive,
   Monitor,
   Palette,
   PenTool,
+  RefreshCw,
   RotateCcw,
+  ShieldCheck,
   SlidersHorizontal,
   SunMoon,
   Trash2,
+  WifiOff,
   Wrench,
   X,
 } from 'lucide-react';
@@ -23,17 +28,37 @@ import {
   resolveCursorColors,
 } from '../core/annotations';
 import {
+  applyPendingPwaUpdate,
+  getPwaRuntimeStatus,
+  refreshPwaRegistrationSnapshot,
+  subscribePwaRuntimeStatus,
+  type PwaRuntimeStatus,
+} from '../core/pwaStatus';
+import {
+  formatBytesPtBr,
+  type StorageOverviewReport,
+} from '../core/storageStats';
+import {
   ACCENT_PRESETS,
   ALL_TOOLBAR_ITEMS,
+  ANNOTATION_TOOLBAR_LAYOUTS,
   DEFAULT_PAGE_APPEARANCE,
   MARGIN_BACKGROUND_PRESETS,
   THEME_DEFINITIONS,
 } from '../core/themes';
+import { searchIndexer } from '../pdf/searchIndexer';
+import { ToolbarLayoutPreviewSvg } from './ToolbarLayoutPreviewSvg';
+import {
+  clearRuntimeCachePreservingUserData,
+  computeStorageOverviewReport,
+  requestPersistentStorage,
+} from '../storage/db';
 import type {
   AnimationIntensity,
   AnnotationShortcuts,
   AppSettings,
   AppTheme,
+  BookRecord,
   CoverSize,
   DrawingCursorColorMode,
   DrawingCursorSettings,
@@ -55,9 +80,11 @@ interface SettingsModalProps {
   isOpen: boolean;
   onClose: () => void;
   settings: AppSettings;
+  books: BookRecord[];
   session?: WorkspaceSessionState;
   onUpdateSettings: (next: AppSettings) => void;
   onOpenPenTest: () => void;
+  onOpenBackupModal?: (tab: 'backup' | 'restore') => void;
 }
 
 type SettingsTab =
@@ -66,6 +93,7 @@ type SettingsTab =
   | 'caneta'
   | 'interface'
   | 'barra'
+  | 'armazenamento'
   | 'diagnostico';
 
 const PAGE_APPEARANCE_OPTIONS: Array<{
@@ -109,13 +137,112 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   isOpen,
   onClose,
   settings,
+  books,
   session,
   onUpdateSettings,
   onOpenPenTest,
+  onOpenBackupModal,
 }) => {
   const [activeTab, setActiveTab] = useState<SettingsTab>('tema');
+  const [hoveredTab, setHoveredTab] = useState<SettingsTab | null>(null);
   const [diagVersion, setDiagVersion] = useState(0);
   const [copiedDiag, setCopiedDiag] = useState(false);
+
+  const navRef = useRef<HTMLElement | null>(null);
+  const tabRefs = useRef<Partial<Record<SettingsTab, HTMLButtonElement | null>>>({});
+  const [activeRect, setActiveRect] = useState<{
+    left: number;
+    top: number;
+    width: number;
+    height: number;
+    ready: boolean;
+  }>({ left: 0, top: 0, width: 0, height: 0, ready: false });
+  const [hoverRect, setHoverRect] = useState<{
+    left: number;
+    top: number;
+    width: number;
+    height: number;
+    visible: boolean;
+  }>({ left: 0, top: 0, width: 0, height: 0, visible: false });
+
+  const [storageReport, setStorageReport] = useState<StorageOverviewReport | null>(
+    null,
+  );
+  const [isLoadingStorage, setIsLoadingStorage] = useState(false);
+  const [isClearingCache, setIsClearingCache] = useState(false);
+  const [cacheNotice, setCacheNotice] = useState<string | null>(null);
+  const [pwaStatus, setPwaStatus] = useState<PwaRuntimeStatus>(() =>
+    getPwaRuntimeStatus(),
+  );
+
+  const measureTabRect = useCallback((tabId: SettingsTab) => {
+    const el = tabRefs.current[tabId];
+    if (!el) return null;
+    return {
+      left: el.offsetLeft,
+      top: el.offsetTop,
+      width: el.offsetWidth,
+      height: el.offsetHeight,
+    };
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!isOpen) return;
+    const rect = measureTabRect(activeTab);
+    if (rect) {
+      setActiveRect({ ...rect, ready: true });
+    }
+  }, [isOpen, activeTab, measureTabRect]);
+
+  useEffect(() => {
+    if (!isOpen) {
+      setHoveredTab(null);
+      setHoverRect((prev) => ({ ...prev, visible: false }));
+      return;
+    }
+    const onResize = () => {
+      const rect = measureTabRect(activeTab);
+      if (rect) setActiveRect({ ...rect, ready: true });
+      if (hoveredTab) {
+        const hRect = measureTabRect(hoveredTab);
+        if (hRect) setHoverRect({ ...hRect, visible: true });
+      }
+    };
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, [isOpen, activeTab, hoveredTab, measureTabRect]);
+
+  const handleTabHover = (tabId: SettingsTab) => {
+    setHoveredTab(tabId);
+    const rect = measureTabRect(tabId);
+    if (rect) {
+      setHoverRect({ ...rect, visible: true });
+    }
+  };
+
+  const handleNavMouseLeave = () => {
+    setHoveredTab(null);
+    setHoverRect((prev) => ({ ...prev, visible: false }));
+  };
+
+  const loadStorageStats = useCallback(async () => {
+    setIsLoadingStorage(true);
+    try {
+      const report = await computeStorageOverviewReport(books);
+      setStorageReport(report);
+    } finally {
+      setIsLoadingStorage(false);
+    }
+  }, [books]);
+
+  useEffect(() => {
+    if (!isOpen || activeTab !== 'armazenamento') return;
+    void loadStorageStats();
+    void refreshPwaRegistrationSnapshot().then(setPwaStatus);
+    return subscribePwaRuntimeStatus(() => {
+      setPwaStatus(getPwaRuntimeStatus());
+    });
+  }, [isOpen, activeTab, loadStorageStats]);
 
   if (!isOpen) return null;
 
@@ -193,12 +320,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     { id: 'caneta', label: 'Caneta e margens', icon: <PenTool size={15} strokeWidth={1.75} /> },
     { id: 'interface', label: 'Interface e capas', icon: <SlidersHorizontal size={15} strokeWidth={1.75} /> },
     { id: 'barra', label: 'Barra do leitor', icon: <Wrench size={15} strokeWidth={1.75} /> },
+    { id: 'armazenamento', label: 'Armazenamento', icon: <HardDrive size={15} strokeWidth={1.75} /> },
     { id: 'diagnostico', label: 'Diagnóstico', icon: <Activity size={15} strokeWidth={1.75} /> },
   ];
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4"
+      className="kt-backdrop fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4"
       role="dialog"
       aria-modal="true"
       aria-labelledby="settings-modal-title"
@@ -207,7 +335,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       }}
     >
       <div
-        className="flex max-h-[88vh] w-full max-w-3xl flex-col overflow-hidden rounded-xl border kt-transition"
+        className="kt-modal-panel flex max-h-[88vh] w-full max-w-3xl flex-col overflow-hidden rounded-xl border shadow-2xl"
         style={{
           backgroundColor: 'var(--kt-surface)',
           borderColor: 'var(--kt-border)',
@@ -231,7 +359,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             onClick={onClose}
             aria-label="Fechar configurações"
             title="Fechar"
-            className="flex h-9 w-9 items-center justify-center rounded-lg border kt-transition hover:opacity-80"
+            className="kt-btn flex h-9 w-9 items-center justify-center rounded-lg border"
             style={{
               borderColor: 'var(--kt-border)',
               backgroundColor: 'var(--kt-surface-elevated)',
@@ -244,32 +372,96 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
         <div className="flex min-h-0 flex-1 flex-col md:flex-row">
           <nav
+            ref={navRef}
             aria-label="Categorias de configurações"
-            className="flex shrink-0 gap-1 overflow-x-auto border-b p-3 md:w-52 md:flex-col md:border-r md:border-b-0"
+            onMouseLeave={handleNavMouseLeave}
+            className="relative flex shrink-0 gap-1 overflow-x-auto border-b p-3 md:w-52 md:flex-col md:border-r md:border-b-0"
             style={{ borderColor: 'var(--kt-border)' }}
           >
+            {/* Indicador deslizante do cursor */}
+            <div
+              aria-hidden="true"
+              data-testid="settings-hover-indicator"
+              className="pointer-events-none absolute top-0 left-0 rounded-lg border"
+              style={{
+                width: `${hoverRect.width}px`,
+                height: `${hoverRect.height}px`,
+                transform: `translate3d(${hoverRect.left}px, ${hoverRect.top}px, 0)`,
+                opacity: hoverRect.visible ? 1 : 0,
+                backgroundColor: 'var(--kt-hover-bg-strong)',
+                borderColor: 'color-mix(in srgb, var(--kt-accent) 32%, var(--kt-border))',
+                transitionProperty: 'transform, width, height, opacity',
+                transitionDuration: 'var(--kt-anim-ms)',
+                transitionTimingFunction: 'var(--kt-ease-out)',
+              }}
+            />
+
+            {/* Indicador deslizante da aba ativa */}
+            <div
+              aria-hidden="true"
+              data-testid="settings-active-indicator"
+              className="pointer-events-none absolute top-0 left-0 rounded-lg border"
+              style={{
+                width: `${activeRect.width}px`,
+                height: `${activeRect.height}px`,
+                transform: `translate3d(${activeRect.left}px, ${activeRect.top}px, 0)`,
+                opacity: activeRect.ready ? 1 : 0,
+                backgroundColor: 'var(--kt-surface-elevated)',
+                borderColor: 'var(--kt-border)',
+                transitionProperty: 'transform, width, height, opacity',
+                transitionDuration: 'var(--kt-anim-ms)',
+                transitionTimingFunction: 'var(--kt-ease-out)',
+              }}
+            >
+              <span
+                className="absolute bottom-1 left-2 right-2 h-0.5 rounded-full md:top-2 md:right-auto md:bottom-2 md:left-0 md:h-auto md:w-0.5"
+                style={{ backgroundColor: 'var(--kt-accent)' }}
+              />
+            </div>
+
             {tabs.map((tab) => {
               const active = activeTab === tab.id;
+              const isHovered = hoveredTab === tab.id;
               return (
                 <button
                   key={tab.id}
+                  ref={(el) => {
+                    tabRefs.current[tab.id] = el;
+                  }}
                   type="button"
                   onClick={() => setActiveTab(tab.id)}
-                  className="flex items-center gap-2.5 rounded-lg px-3 py-2 text-left text-sm font-medium whitespace-nowrap kt-transition"
+                  onMouseEnter={() => handleTabHover(tab.id)}
+                  onFocus={() => handleTabHover(tab.id)}
+                  aria-current={active ? 'page' : undefined}
+                  className="kt-nav-item flex items-center gap-2.5 rounded-lg border border-transparent px-3 py-2 text-left text-sm font-medium whitespace-nowrap"
                   style={{
-                    backgroundColor: active ? 'var(--kt-surface-elevated)' : 'transparent',
-                    color: active ? 'var(--kt-text)' : 'var(--kt-text-muted)',
-                    border: active ? '1px solid var(--kt-border)' : '1px solid transparent',
+                    color: active || isHovered ? 'var(--kt-text)' : 'var(--kt-text-muted)',
                   }}
                 >
-                  {tab.icon}
-                  <span>{tab.label}</span>
+                  <span
+                    className="kt-transition flex shrink-0 items-center"
+                    style={{
+                      color: active ? 'var(--kt-accent)' : undefined,
+                      transform: isHovered && !active ? 'translateX(1px)' : 'translateX(0)',
+                    }}
+                  >
+                    {tab.icon}
+                  </span>
+                  <span
+                    className="kt-transition"
+                    style={{
+                      transform: isHovered && !active ? 'translateX(2px)' : 'translateX(0)',
+                    }}
+                  >
+                    {tab.label}
+                  </span>
                 </button>
               );
             })}
           </nav>
 
-          <div className="flex-1 overflow-y-auto p-5 space-y-6">
+          <div className="flex-1 overflow-y-auto p-5">
+            <div key={activeTab} className="kt-tab-panel space-y-6">
             {activeTab === 'tema' && (
               <>
                 <section className="space-y-3">
@@ -299,7 +491,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             })
                           }
                           aria-pressed={selected}
-                          className="flex flex-col items-start gap-2 rounded-lg border p-3 text-left kt-transition"
+                          className="kt-option flex flex-col items-start gap-2 rounded-lg border p-3 text-left"
                           style={{
                             backgroundColor: def.bg,
                             color: def.text,
@@ -334,7 +526,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   className="space-y-3 border-t pt-5"
                   style={{ borderColor: 'var(--kt-border)' }}
                 >
-                  <label className="flex cursor-pointer items-center justify-between gap-4">
+                  <label className="kt-option-row -mx-2.5 flex cursor-pointer items-center justify-between gap-4 rounded-lg px-2.5 py-2">
                     <div className="flex items-center gap-2.5">
                       <Monitor size={16} strokeWidth={1.75} style={{ color: 'var(--kt-text-muted)' }} />
                       <div>
@@ -434,10 +626,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           title={preset.name}
                           aria-label={`Cor de destaque ${preset.name}`}
                           aria-pressed={active}
-                          className="flex items-center gap-2 rounded-lg border px-3 py-1.5 text-xs font-medium kt-transition"
+                          data-surface-tint="true"
+                          className="kt-option flex items-center gap-2 rounded-lg border px-3 py-1.5 text-xs font-medium"
                           style={{
                             borderColor: active ? 'var(--kt-accent)' : 'var(--kt-border)',
                             backgroundColor: 'var(--kt-surface-elevated)',
+                            boxShadow: active ? '0 0 0 1px var(--kt-accent-ring)' : 'none',
                           }}
                         >
                           <span
@@ -449,7 +643,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       );
                     })}
                     <label
-                      className="flex cursor-pointer items-center gap-2 rounded-lg border px-3 py-1.5 text-xs font-medium"
+                      data-surface-tint="true"
+                      className="kt-option flex cursor-pointer items-center gap-2 rounded-lg border px-3 py-1.5 text-xs font-medium"
                       style={{
                         borderColor: 'var(--kt-border)',
                         backgroundColor: 'var(--kt-surface-elevated)',
@@ -489,7 +684,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           type="button"
                           onClick={() => updatePageAppearance({ mode: opt.id })}
                           aria-pressed={active}
-                          className="flex flex-col items-start gap-2 rounded-lg border p-3 text-left kt-transition"
+                          className="kt-option flex flex-col items-start gap-2 rounded-lg border p-3 text-left"
                           style={{
                             backgroundColor: opt.previewBg,
                             color: opt.previewInk,
@@ -511,7 +706,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   className="space-y-4 border-t pt-5"
                   style={{ borderColor: 'var(--kt-border)' }}
                 >
-                  <label className="flex cursor-pointer items-center justify-between gap-4">
+                  <label className="kt-option-row -mx-2.5 flex cursor-pointer items-center justify-between gap-4 rounded-lg px-2.5 py-2">
                     <div>
                       <div className="text-sm font-medium">
                         Preservar cores de fotos e imagens nos modos escuros
@@ -621,12 +816,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             updatePenAndMargin({ defaultMarginPattern: opt.id })
                           }
                           aria-pressed={active}
-                          className="rounded-lg border px-3 py-2 text-xs font-medium kt-transition"
+                          data-surface-tint="true"
+                          className="kt-option rounded-lg border px-3 py-2 text-xs font-medium"
                           style={{
                             borderColor: active ? 'var(--kt-accent)' : 'var(--kt-border)',
                             backgroundColor: active
                               ? 'var(--kt-surface-elevated)'
                               : 'transparent',
+                            boxShadow: active ? '0 0 0 1px var(--kt-accent-ring)' : 'none',
                           }}
                         >
                           {opt.label}
@@ -654,7 +851,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                               })
                             }
                             aria-pressed={active}
-                            className="flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium kt-transition"
+                            data-surface-tint="true"
+                            className="kt-option flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium"
                             style={{
                               borderColor: active
                                 ? 'var(--kt-accent)'
@@ -662,6 +860,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                               backgroundColor: active
                                 ? 'var(--kt-surface-elevated)'
                                 : 'transparent',
+                              boxShadow: active ? '0 0 0 1px var(--kt-accent-ring)' : 'none',
                             }}
                           >
                             {preset.swatch && (
@@ -678,7 +877,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         );
                       })}
                       <label
-                        className="flex cursor-pointer items-center gap-2 rounded-lg border px-2.5 py-1.5 text-xs font-medium"
+                        data-surface-tint="true"
+                        className="kt-option flex cursor-pointer items-center gap-2 rounded-lg border px-2.5 py-1.5 text-xs font-medium"
                         style={{
                           borderColor:
                             settings.penAndMargin.defaultMarginBackgroundColor.startsWith(
@@ -814,12 +1014,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           type="button"
                           onClick={() => updateCursorSettings({ style: opt.id })}
                           aria-pressed={active}
-                          className="rounded-lg border px-3 py-2 text-xs font-medium kt-transition"
+                          data-surface-tint="true"
+                          className="kt-option rounded-lg border px-3 py-2 text-xs font-medium"
                           style={{
                             borderColor: active ? 'var(--kt-accent)' : 'var(--kt-border)',
                             backgroundColor: active
                               ? 'var(--kt-surface-elevated)'
                               : 'transparent',
+                            boxShadow: active ? '0 0 0 1px var(--kt-accent-ring)' : 'none',
                           }}
                         >
                           {opt.label}
@@ -892,7 +1094,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                               updateCursorSettings({ colorMode: opt.id })
                             }
                             aria-pressed={active}
-                            className="rounded-lg border px-3 py-1.5 text-xs font-medium kt-transition"
+                            data-surface-tint="true"
+                            className="kt-option rounded-lg border px-3 py-1.5 text-xs font-medium"
                             style={{
                               borderColor: active
                                 ? 'var(--kt-accent)'
@@ -900,6 +1103,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                               backgroundColor: active
                                 ? 'var(--kt-surface-elevated)'
                                 : 'transparent',
+                              boxShadow: active ? '0 0 0 1px var(--kt-accent-ring)' : 'none',
                             }}
                           >
                             {opt.label}
@@ -935,7 +1139,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <button
                       type="button"
                       onClick={onOpenPenTest}
-                      className="flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium kt-transition"
+                      className="kt-btn flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium"
                       style={{
                         borderColor: 'var(--kt-accent)',
                         backgroundColor: 'var(--kt-surface-elevated)',
@@ -963,12 +1167,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             type="button"
                             onClick={() => updatePenAndMargin({ pressureCurve: opt.id })}
                             aria-pressed={active}
-                            className="rounded-lg border px-3 py-2 text-xs font-medium kt-transition"
+                            data-surface-tint="true"
+                            className="kt-option rounded-lg border px-3 py-2 text-xs font-medium"
                             style={{
                               borderColor: active ? 'var(--kt-accent)' : 'var(--kt-border)',
                               backgroundColor: active
                                 ? 'var(--kt-surface-elevated)'
                                 : 'transparent',
+                              boxShadow: active ? '0 0 0 1px var(--kt-accent-ring)' : 'none',
                             }}
                           >
                             {opt.label}
@@ -1022,7 +1228,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     />
                   </label>
 
-                  <label className="flex cursor-pointer items-center justify-between gap-4">
+                  <label className="kt-option-row -mx-2.5 flex cursor-pointer items-center justify-between gap-4 rounded-lg px-2.5 py-2">
                     <div>
                       <div className="text-sm font-medium">Usar inclinação da caneta</div>
                       <div className="text-xs" style={{ color: 'var(--kt-text-muted)' }}>
@@ -1039,7 +1245,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     />
                   </label>
 
-                  <label className="flex cursor-pointer items-center justify-between gap-4">
+                  <label className="kt-option-row -mx-2.5 flex cursor-pointer items-center justify-between gap-4 rounded-lg px-2.5 py-2">
                     <div>
                       <div className="text-sm font-medium">Rejeição de palma</div>
                       <div className="text-xs" style={{ color: 'var(--kt-text-muted)' }}>
@@ -1100,7 +1306,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                               updatePenAndMargin({ autoSaveInterval: opt.id })
                             }
                             aria-pressed={active}
-                            className="rounded-lg border px-2.5 py-2 text-xs font-medium kt-transition"
+                            data-surface-tint="true"
+                            className="kt-option rounded-lg border px-2.5 py-2 text-xs font-medium"
                             style={{
                               borderColor: active
                                 ? 'var(--kt-accent)'
@@ -1108,6 +1315,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                               backgroundColor: active
                                 ? 'var(--kt-surface-elevated)'
                                 : 'transparent',
+                              boxShadow: active ? '0 0 0 1px var(--kt-accent-ring)' : 'none',
                             }}
                           >
                             {opt.label}
@@ -1144,7 +1352,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       (item) => (
                         <label
                           key={item.key}
-                          className="flex items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs"
+                          className="kt-option-row flex items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs"
                           style={{
                             borderColor: 'var(--kt-border)',
                             backgroundColor: 'var(--kt-surface-elevated)',
@@ -1191,12 +1399,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             onUpdateSettings({ ...settings, coverSize: opt.id })
                           }
                           aria-pressed={active}
-                          className="rounded-lg border px-3 py-2 text-sm font-medium kt-transition"
+                          data-surface-tint="true"
+                          className="kt-option rounded-lg border px-3 py-2 text-sm font-medium"
                           style={{
                             borderColor: active ? 'var(--kt-accent)' : 'var(--kt-border)',
                             backgroundColor: active
                               ? 'var(--kt-surface-elevated)'
                               : 'transparent',
+                            boxShadow: active ? '0 0 0 1px var(--kt-accent-ring)' : 'none',
                           }}
                         >
                           {opt.label}
@@ -1225,12 +1435,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             onUpdateSettings({ ...settings, density: opt.id })
                           }
                           aria-pressed={active}
-                          className="rounded-lg border px-3 py-2 text-sm font-medium kt-transition"
+                          data-surface-tint="true"
+                          className="kt-option rounded-lg border px-3 py-2 text-sm font-medium"
                           style={{
                             borderColor: active ? 'var(--kt-accent)' : 'var(--kt-border)',
                             backgroundColor: active
                               ? 'var(--kt-surface-elevated)'
                               : 'transparent',
+                            boxShadow: active ? '0 0 0 1px var(--kt-accent-ring)' : 'none',
                           }}
                         >
                           {opt.label}
@@ -1247,7 +1459,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <div>
                     <h3 className="text-sm font-semibold">Intensidade das animações</h3>
                     <p className="text-xs" style={{ color: 'var(--kt-text-muted)' }}>
-                      Transições sutis de interface. Também respeita a preferência do sistema.
+                      Controla as transições da interface e a grade de pontos interativa da biblioteca.
                     </p>
                   </div>
                   <div className="grid grid-cols-3 gap-2">
@@ -1268,12 +1480,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             })
                           }
                           aria-pressed={active}
-                          className="rounded-lg border px-3 py-2 text-xs font-medium kt-transition"
+                          data-surface-tint="true"
+                          className="kt-option rounded-lg border px-3 py-2 text-xs font-medium"
                           style={{
                             borderColor: active ? 'var(--kt-accent)' : 'var(--kt-border)',
                             backgroundColor: active
                               ? 'var(--kt-surface-elevated)'
                               : 'transparent',
+                            boxShadow: active ? '0 0 0 1px var(--kt-accent-ring)' : 'none',
                           }}
                         >
                           {opt.label}
@@ -1286,37 +1500,117 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             )}
 
             {activeTab === 'barra' && (
-              <section className="space-y-3">
-                <div>
-                  <h3 className="text-sm font-semibold">Itens visíveis na barra do leitor</h3>
-                  <p className="text-xs" style={{ color: 'var(--kt-text-muted)' }}>
-                    Escolha quais controles aparecem na barra superior durante a leitura.
-                  </p>
-                </div>
-                <div className="space-y-2">
-                  {ALL_TOOLBAR_ITEMS.map((item) => {
-                    const checked = settings.toolbarItems.includes(item.id);
-                    return (
-                      <label
-                        key={item.id}
-                        className="flex cursor-pointer items-center justify-between rounded-lg border px-3.5 py-2.5"
-                        style={{
-                          borderColor: 'var(--kt-border)',
-                          backgroundColor: 'var(--kt-surface-elevated)',
-                        }}
-                      >
-                        <span className="text-sm">{item.label}</span>
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          onChange={() => toggleToolbarItem(item.id)}
-                          className="h-4 w-4 accent-[var(--kt-accent)]"
-                        />
-                      </label>
-                    );
-                  })}
-                </div>
-              </section>
+              <div className="space-y-6">
+                <section className="space-y-3">
+                  <div>
+                    <h3 className="text-sm font-semibold">
+                      Disposição da barra de anotação
+                    </h3>
+                    <p
+                      className="text-xs"
+                      style={{ color: 'var(--kt-text-muted)' }}
+                    >
+                      Escolha como organizar as ferramentas de anotação no leitor.
+                      Você também pode alternar direto pelo ícone de disposição na
+                      própria barra.
+                    </p>
+                  </div>
+
+                  <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                    {ANNOTATION_TOOLBAR_LAYOUTS.map((opt) => {
+                      const currentLayout =
+                        settings.annotationToolbarLayout ?? 'classica';
+                      const active = currentLayout === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          data-testid={`settings-toolbar-layout-${opt.id}`}
+                          aria-pressed={active}
+                          onClick={() =>
+                            onUpdateSettings({
+                              ...settings,
+                              annotationToolbarLayout: opt.id,
+                            })
+                          }
+                          className="kt-option flex flex-col gap-2 rounded-xl border p-3 text-left"
+                          style={{
+                            borderColor: active
+                              ? 'var(--kt-accent)'
+                              : 'var(--kt-border)',
+                            backgroundColor: active
+                              ? 'var(--kt-accent-soft)'
+                              : 'var(--kt-surface-elevated)',
+                          }}
+                        >
+                          <ToolbarLayoutPreviewSvg
+                            layout={opt.id}
+                            active={active}
+                          />
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-sm font-semibold">
+                              {opt.label}
+                            </span>
+                            {active && (
+                              <Check
+                                size={14}
+                                style={{ color: 'var(--kt-accent)' }}
+                              />
+                            )}
+                          </div>
+                          <span
+                            className="text-xs leading-snug"
+                            style={{ color: 'var(--kt-text-muted)' }}
+                          >
+                            {opt.description}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </section>
+
+                <section
+                  className="space-y-3 border-t pt-5"
+                  style={{ borderColor: 'var(--kt-border)' }}
+                >
+                  <div>
+                    <h3 className="text-sm font-semibold">
+                      Itens visíveis na barra do leitor
+                    </h3>
+                    <p
+                      className="text-xs"
+                      style={{ color: 'var(--kt-text-muted)' }}
+                    >
+                      Escolha quais controles aparecem na barra superior durante a
+                      leitura.
+                    </p>
+                  </div>
+                  <div className="space-y-2">
+                    {ALL_TOOLBAR_ITEMS.map((item) => {
+                      const checked = settings.toolbarItems.includes(item.id);
+                      return (
+                        <label
+                          key={item.id}
+                          className="kt-option-row flex cursor-pointer items-center justify-between rounded-lg border px-3.5 py-2.5"
+                          style={{
+                            borderColor: 'var(--kt-border)',
+                            backgroundColor: 'var(--kt-surface-elevated)',
+                          }}
+                        >
+                          <span className="text-sm">{item.label}</span>
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => toggleToolbarItem(item.id)}
+                            className="h-4 w-4 accent-[var(--kt-accent)]"
+                          />
+                        </label>
+                      );
+                    })}
+                  </div>
+                </section>
+              </div>
             )}
 
             {activeTab === 'diagnostico' && (() => {
@@ -1343,7 +1637,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             window.setTimeout(() => setCopiedDiag(false), 2500);
                           });
                         }}
-                        className="flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium kt-transition"
+                        className="kt-btn flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium"
                         style={{
                           borderColor: 'var(--kt-accent)',
                           backgroundColor: 'var(--kt-surface-elevated)',
@@ -1361,7 +1655,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           clearDiagnostics();
                           setDiagVersion((v) => v + 1);
                         }}
-                        className="flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium kt-transition hover:opacity-80"
+                        className="kt-btn flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium"
                         style={{
                           borderColor: 'var(--kt-border)',
                           color: 'var(--kt-text-muted)',
@@ -1430,6 +1724,369 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </section>
               );
             })()}
+
+            {activeTab === 'armazenamento' && (
+              <div className="space-y-6 text-xs" data-testid="storage-settings-panel">
+                <section className="space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-sm font-semibold">
+                        Modo offline e armazenamento persistente
+                      </h3>
+                      <p style={{ color: 'var(--kt-text-muted)' }}>
+                        Todos os dados ficam no navegador sem depender de servidor externo.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void loadStorageStats()}
+                      disabled={isLoadingStorage}
+                      className="kt-btn flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 font-medium"
+                      style={{
+                        borderColor: 'var(--kt-border)',
+                        backgroundColor: 'var(--kt-surface-elevated)',
+                      }}
+                    >
+                      <RefreshCw
+                        size={13}
+                        className={isLoadingStorage ? 'animate-spin' : ''}
+                      />
+                      <span>Atualizar</span>
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div
+                      className="space-y-1.5 rounded-lg border p-3.5"
+                      style={{
+                        borderColor: 'var(--kt-border)',
+                        backgroundColor: 'var(--kt-surface-elevated)',
+                      }}
+                    >
+                      <div className="flex items-center gap-2 font-semibold">
+                        <WifiOff size={14} style={{ color: 'var(--kt-accent)' }} />
+                        <span>Funcionamento sem internet</span>
+                      </div>
+                      <div
+                        data-testid="pwa-offline-status"
+                        style={{ color: 'var(--kt-text-muted)' }}
+                      >
+                        {pwaStatus.offlineReady || pwaStatus.registered
+                          ? 'Service Worker ativo — pronto para abrir sem internet após o primeiro carregamento.'
+                          : 'Worker offline disponível apenas após geração/carregamento em modo de produção.'}
+                      </div>
+                      {pwaStatus.needRefresh && (
+                        <button
+                          type="button"
+                          onClick={() => void applyPendingPwaUpdate()}
+                          className="kt-btn-primary mt-1 rounded-md px-2.5 py-1 font-semibold"
+                          style={{
+                            backgroundColor: 'var(--kt-accent)',
+                            color: 'var(--kt-accent-contrast)',
+                          }}
+                        >
+                          Atualizar versão em cache
+                        </button>
+                      )}
+                    </div>
+
+                    <div
+                      className="space-y-2 rounded-lg border p-3.5"
+                      style={{
+                        borderColor: 'var(--kt-border)',
+                        backgroundColor: 'var(--kt-surface-elevated)',
+                      }}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 font-semibold">
+                          <ShieldCheck
+                            size={14}
+                            style={{ color: 'var(--kt-accent)' }}
+                          />
+                          <span>Armazenamento persistente</span>
+                        </div>
+                        <span
+                          data-testid="storage-persisted-badge"
+                          className="font-mono-tabular font-semibold"
+                          style={{
+                            color: storageReport?.persisted
+                              ? 'var(--kt-accent)'
+                              : 'var(--kt-text-muted)',
+                          }}
+                        >
+                          {storageReport?.persisted === true
+                            ? 'Concedido'
+                            : storageReport?.persisted === false
+                              ? 'Não concedido'
+                              : 'Indisponível'}
+                        </span>
+                      </div>
+                      <p style={{ color: 'var(--kt-text-muted)' }}>
+                        Evita que o navegador apague seus livros e anotações quando houver pouco espaço no disco.
+                      </p>
+                      {storageReport?.persisted === false && (
+                        <button
+                          type="button"
+                          data-testid="request-persistent-storage-btn"
+                          onClick={async () => {
+                            const granted = await requestPersistentStorage();
+                            setCacheNotice(
+                              granted
+                                ? 'Armazenamento persistente concedido pelo navegador.'
+                                : 'O navegador manteve o modo padrão; faça backup periódico em .zip por segurança.',
+                            );
+                            await loadStorageStats();
+                          }}
+                          className="kt-btn rounded-md border px-2.5 py-1 font-medium"
+                          style={{
+                            borderColor: 'var(--kt-accent)',
+                            backgroundColor: 'var(--kt-surface)',
+                          }}
+                        >
+                          Solicitar armazenamento persistente
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </section>
+
+                {storageReport && (
+                  <section
+                    className="space-y-3 border-t pt-5"
+                    style={{ borderColor: 'var(--kt-border)' }}
+                  >
+                    <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+                      <div
+                        className="rounded-lg border p-3"
+                        style={{
+                          borderColor: 'var(--kt-border)',
+                          backgroundColor: 'var(--kt-surface-elevated)',
+                        }}
+                      >
+                        <div style={{ color: 'var(--kt-text-muted)' }}>
+                          Dados do usuário
+                        </div>
+                        <div className="mt-0.5 font-mono-tabular text-sm font-semibold">
+                          {formatBytesPtBr(storageReport.userDataTotalBytes)}
+                        </div>
+                      </div>
+                      <div
+                        className="rounded-lg border p-3"
+                        style={{
+                          borderColor: 'var(--kt-border)',
+                          backgroundColor: 'var(--kt-surface-elevated)',
+                        }}
+                      >
+                        <div style={{ color: 'var(--kt-text-muted)' }}>
+                          Índice de busca
+                        </div>
+                        <div className="mt-0.5 font-mono-tabular text-sm font-semibold">
+                          {formatBytesPtBr(storageReport.searchIndexTotalBytes)}
+                        </div>
+                      </div>
+                      <div
+                        className="rounded-lg border p-3"
+                        style={{
+                          borderColor: 'var(--kt-border)',
+                          backgroundColor: 'var(--kt-surface-elevated)',
+                        }}
+                      >
+                        <div style={{ color: 'var(--kt-text-muted)' }}>
+                          Cache offline
+                        </div>
+                        <div className="mt-0.5 font-mono-tabular text-sm font-semibold">
+                          {formatBytesPtBr(storageReport.cacheStorageBytes)}
+                        </div>
+                      </div>
+                      <div
+                        className="rounded-lg border p-3"
+                        style={{
+                          borderColor: 'var(--kt-border)',
+                          backgroundColor: 'var(--kt-surface-elevated)',
+                        }}
+                      >
+                        <div style={{ color: 'var(--kt-text-muted)' }}>
+                          Cota usada
+                        </div>
+                        <div className="mt-0.5 font-mono-tabular text-sm font-semibold">
+                          {storageReport.usageBytes !== null
+                            ? formatBytesPtBr(storageReport.usageBytes)
+                            : '—'}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div
+                      className="flex flex-wrap items-center justify-between gap-3 rounded-lg border p-3.5"
+                      style={{
+                        borderColor: 'var(--kt-border)',
+                        backgroundColor: 'var(--kt-surface-elevated)',
+                      }}
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="font-semibold">Limpar cache regenerável</div>
+                        <p style={{ color: 'var(--kt-text-muted)' }}>
+                          Remove o cache de arquivos estáticos (CacheStorage) e o índice de busca textual para liberar espaço. Livros, PDFs, anotações, ligações, recortes e coleções permanecem intactos.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={isClearingCache}
+                        data-testid="clear-cache-btn"
+                        onClick={async () => {
+                          setIsClearingCache(true);
+                          try {
+                            const res =
+                              await clearRuntimeCachePreservingUserData();
+                            await searchIndexer.refreshBookStats(books);
+                            await loadStorageStats();
+                            setCacheNotice(
+                              `Cache limpo: ${res.clearedCachesCount} bloco(s) offline e ${res.clearedSearchIndexPages} pág(s). de índice liberados sem apagar dados do usuário.`,
+                            );
+                          } finally {
+                            setIsClearingCache(false);
+                          }
+                        }}
+                        className="kt-btn flex shrink-0 items-center gap-1.5 rounded-lg border px-3 py-2 font-medium"
+                        style={{
+                          borderColor: 'var(--kt-border)',
+                          backgroundColor: 'var(--kt-surface)',
+                        }}
+                      >
+                        <Trash2 size={13} />
+                        <span>
+                          {isClearingCache ? 'Limpando...' : 'Limpar cache'}
+                        </span>
+                      </button>
+                    </div>
+
+                    {cacheNotice && (
+                      <div
+                        role="status"
+                        data-testid="clear-cache-notice"
+                        className="rounded-lg border px-3 py-2"
+                        style={{
+                          borderColor: 'var(--kt-accent)',
+                          backgroundColor: 'var(--kt-surface-elevated)',
+                        }}
+                      >
+                        {cacheNotice}
+                      </div>
+                    )}
+                  </section>
+                )}
+
+                <section
+                  className="space-y-2.5 border-t pt-5"
+                  style={{ borderColor: 'var(--kt-border)' }}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h3 className="text-sm font-semibold">Uso por livro</h3>
+                    {onOpenBackupModal && (
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onClose();
+                            onOpenBackupModal('backup');
+                          }}
+                          className="kt-btn flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 font-medium"
+                          style={{
+                            borderColor: 'var(--kt-accent)',
+                            backgroundColor: 'var(--kt-surface-elevated)',
+                          }}
+                        >
+                          <Archive size={13} />
+                          <span>Exportar backup (.zip)</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onClose();
+                            onOpenBackupModal('restore');
+                          }}
+                          className="kt-btn rounded-lg border px-2.5 py-1.5 font-medium"
+                          style={{
+                            borderColor: 'var(--kt-border)',
+                            backgroundColor: 'var(--kt-surface-elevated)',
+                          }}
+                        >
+                          Restaurar...
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  {!storageReport || storageReport.books.length === 0 ? (
+                    <p style={{ color: 'var(--kt-text-muted)' }}>
+                      Nenhum livro importado até o momento.
+                    </p>
+                  ) : (
+                    <div
+                      className="overflow-x-auto rounded-lg border"
+                      style={{ borderColor: 'var(--kt-border)' }}
+                    >
+                      <table className="w-full text-left text-xs">
+                        <thead>
+                          <tr
+                            className="border-b text-[11px]"
+                            style={{
+                              borderColor: 'var(--kt-border)',
+                              backgroundColor: 'var(--kt-surface-elevated)',
+                              color: 'var(--kt-text-muted)',
+                            }}
+                          >
+                            <th className="px-3 py-2 font-medium">Livro</th>
+                            <th className="px-3 py-2 text-right font-medium">PDF</th>
+                            <th className="px-3 py-2 text-right font-medium">
+                              Anot. / Imagens
+                            </th>
+                            <th className="px-3 py-2 text-right font-medium">
+                              Índice
+                            </th>
+                            <th className="px-3 py-2 text-right font-medium">
+                              Total
+                            </th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {storageReport.books.map((row) => (
+                            <tr
+                              key={row.contentHash}
+                              data-testid={`storage-book-row-${row.contentHash}`}
+                              className="kt-table-row border-b last:border-b-0"
+                              style={{ borderColor: 'var(--kt-border)' }}
+                            >
+                              <td className="max-w-[200px] truncate px-3 py-2 font-medium">
+                                {row.title}
+                              </td>
+                              <td className="px-3 py-2 text-right font-mono-tabular">
+                                {row.storageMode === 'fs-handle' &&
+                                row.pdfBytes === 0
+                                  ? 'Disco'
+                                  : formatBytesPtBr(row.pdfBytes)}
+                              </td>
+                              <td className="px-3 py-2 text-right font-mono-tabular">
+                                {formatBytesPtBr(
+                                  row.annotationsBytes + row.assetsBytes,
+                                )}
+                              </td>
+                              <td className="px-3 py-2 text-right font-mono-tabular">
+                                {formatBytesPtBr(row.searchIndexBytes)}
+                              </td>
+                              <td className="px-3 py-2 text-right font-mono-tabular font-semibold">
+                                {formatBytesPtBr(row.totalBytes)}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </section>
+              </div>
+            )}
+            </div>
           </div>
         </div>
       </div>

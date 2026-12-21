@@ -132,6 +132,7 @@ export function createDefaultAppSettings(): AppSettings {
     animationIntensity: 'normal',
     pageAppearance: { ...DEFAULT_PAGE_APPEARANCE },
     toolbarItems: ALL_TOOLBAR_ITEMS.map((item) => item.id),
+    annotationToolbarLayout: 'classica',
     homeSections: createDefaultHomeSections(),
     homeCardVisibility: {
       showTitle: true,
@@ -144,6 +145,8 @@ export function createDefaultAppSettings(): AppSettings {
       secondaryBookHash: null,
       splitRatio: 0.5,
     },
+    lastBackupAt: null,
+    backupReminderDismissedAt: null,
   };
 }
 

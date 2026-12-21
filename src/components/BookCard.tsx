@@ -1,24 +1,32 @@
 import React from 'react';
 import { BookOpen, MoreHorizontal, Pin, Star } from 'lucide-react';
 import { getBookProgressPercent } from '../core/homeSections';
-import type { BookRecord, HomeCardVisibility } from '../types/ktava';
+import type {
+  BookAnnotationSummary,
+  BookRecord,
+  HomeCardVisibility,
+} from '../types/ktava';
+import { NotebookCover } from './NotebookCover';
 
 interface BookCardProps {
   book: BookRecord;
   layout: 'grade' | 'lista' | 'carrossel';
   featured?: boolean;
   visibility: HomeCardVisibility;
+  annotationSummary?: BookAnnotationSummary;
   onOpen: (book: BookRecord) => void;
   onToggleFavorite: (book: BookRecord) => void;
   onTogglePin: (book: BookRecord) => void;
   onManageBook: (book: BookRecord) => void;
+  onContextMenuBook?: (book: BookRecord, x: number, y: number) => void;
+  suppressTooltip?: boolean;
 }
 
 function formatLastReadDate(timestamp: number | null): string {
-  if (!timestamp) return 'Ainda não aberto';
+  if (!timestamp) return 'Não aberto';
   const diffMs = Date.now() - timestamp;
   const diffMin = Math.floor(diffMs / 60000);
-  if (diffMin < 1) return 'Agora há pouco';
+  if (diffMin < 1) return 'Agora';
   if (diffMin < 60) return `Há ${diffMin} min`;
   const diffHours = Math.floor(diffMin / 60);
   if (diffHours < 24) return `Há ${diffHours} h`;
@@ -33,18 +41,29 @@ export const BookCard: React.FC<BookCardProps> = ({
   layout,
   featured = false,
   visibility,
+  annotationSummary,
   onOpen,
   onToggleFavorite,
   onTogglePin,
   onManageBook,
+  onContextMenuBook,
+  suppressTooltip = false,
 }) => {
   const progress = getBookProgressPercent(book);
   const lastReadText = formatLastReadDate(book.lastReadAt);
 
+  const handleContextMenu = (e: React.MouseEvent) => {
+    if (!onContextMenuBook) return;
+    e.preventDefault();
+    e.stopPropagation();
+    onContextMenuBook(book, e.clientX, e.clientY);
+  };
+
   if (featured) {
     return (
       <article
-        className="group flex flex-col gap-4 rounded-xl border p-4 sm:flex-row sm:items-center kt-transition"
+        onContextMenu={handleContextMenu}
+        className="kt-card group flex flex-col gap-4 rounded-xl border p-4 sm:flex-row sm:items-center"
         style={{
           backgroundColor: 'var(--kt-surface)',
           borderColor: 'var(--kt-border)',
@@ -91,7 +110,7 @@ export const BookCard: React.FC<BookCardProps> = ({
                 onClick={() => onTogglePin(book)}
                 aria-label={book.isPinned ? `Desafixar ${book.title}` : `Fixar ${book.title}`}
                 title={book.isPinned ? 'Desafixar' : 'Fixar no topo'}
-                className="flex h-8 w-8 items-center justify-center rounded-lg kt-transition hover:bg-black/10"
+                className="kt-btn flex h-8 w-8 items-center justify-center rounded-lg border border-transparent"
                 style={{
                   color: book.isPinned ? 'var(--kt-accent)' : 'var(--kt-text-muted)',
                 }}
@@ -107,7 +126,7 @@ export const BookCard: React.FC<BookCardProps> = ({
                     : `Adicionar ${book.title} aos favoritos`
                 }
                 title={book.isFavorite ? 'Remover dos favoritos' : 'Favoritar'}
-                className="flex h-8 w-8 items-center justify-center rounded-lg kt-transition hover:bg-black/10"
+                className="kt-btn flex h-8 w-8 items-center justify-center rounded-lg border border-transparent"
                 style={{
                   color: book.isFavorite ? 'var(--kt-accent)' : 'var(--kt-text-muted)',
                 }}
@@ -123,7 +142,7 @@ export const BookCard: React.FC<BookCardProps> = ({
                 onClick={() => onManageBook(book)}
                 aria-label={`Opções de ${book.title}`}
                 title="Opções do livro e capa"
-                className="flex h-8 w-8 items-center justify-center rounded-lg kt-transition hover:bg-black/10"
+                className="kt-btn flex h-8 w-8 items-center justify-center rounded-lg border border-transparent"
                 style={{ color: 'var(--kt-text-muted)' }}
               >
                 <MoreHorizontal size={16} strokeWidth={1.75} />
@@ -171,7 +190,7 @@ export const BookCard: React.FC<BookCardProps> = ({
             <button
               type="button"
               onClick={() => onOpen(book)}
-              className="rounded-lg px-4 py-2 text-xs font-semibold kt-transition hover:opacity-90"
+              className="kt-btn-primary rounded-lg px-4 py-2 text-xs font-semibold"
               style={{
                 backgroundColor: 'var(--kt-accent)',
                 color: 'var(--kt-accent-contrast)',
@@ -188,7 +207,8 @@ export const BookCard: React.FC<BookCardProps> = ({
   if (layout === 'lista') {
     return (
       <article
-        className="group flex items-center justify-between gap-3 rounded-lg border px-3 py-2.5 kt-transition"
+        onContextMenu={handleContextMenu}
+        className="kt-card group flex items-center justify-between gap-3 rounded-lg border px-3 py-2.5"
         style={{
           backgroundColor: 'var(--kt-surface)',
           borderColor: 'var(--kt-border)',
@@ -255,7 +275,7 @@ export const BookCard: React.FC<BookCardProps> = ({
             onClick={() => onTogglePin(book)}
             aria-label={book.isPinned ? `Desafixar ${book.title}` : `Fixar ${book.title}`}
             title={book.isPinned ? 'Desafixar' : 'Fixar'}
-            className="flex h-8 w-8 items-center justify-center rounded-lg kt-transition hover:bg-black/10"
+            className="kt-btn flex h-8 w-8 items-center justify-center rounded-lg border border-transparent"
             style={{
               color: book.isPinned ? 'var(--kt-accent)' : 'var(--kt-text-muted)',
             }}
@@ -271,7 +291,7 @@ export const BookCard: React.FC<BookCardProps> = ({
                 : `Favoritar ${book.title}`
             }
             title={book.isFavorite ? 'Remover dos favoritos' : 'Favoritar'}
-            className="flex h-8 w-8 items-center justify-center rounded-lg kt-transition hover:bg-black/10"
+            className="kt-btn flex h-8 w-8 items-center justify-center rounded-lg border border-transparent"
             style={{
               color: book.isFavorite ? 'var(--kt-accent)' : 'var(--kt-text-muted)',
             }}
@@ -287,7 +307,7 @@ export const BookCard: React.FC<BookCardProps> = ({
             onClick={() => onManageBook(book)}
             aria-label={`Opções de ${book.title}`}
             title="Opções do livro e capa"
-            className="flex h-8 w-8 items-center justify-center rounded-lg kt-transition hover:bg-black/10"
+            className="kt-btn flex h-8 w-8 items-center justify-center rounded-lg border border-transparent"
             style={{ color: 'var(--kt-text-muted)' }}
           >
             <MoreHorizontal size={15} strokeWidth={1.75} />
@@ -299,64 +319,63 @@ export const BookCard: React.FC<BookCardProps> = ({
 
   return (
     <article
-      className="group relative flex flex-col rounded-xl border kt-transition"
+      onContextMenu={handleContextMenu}
+      className="group relative flex flex-col items-center hover:z-30 focus-within:z-30"
       style={{
-        padding: 'var(--kt-card-padding)',
-        backgroundColor: 'var(--kt-surface)',
-        borderColor: 'var(--kt-border)',
         width: layout === 'carrossel' ? 'var(--kt-cover-min-px)' : undefined,
         flexShrink: layout === 'carrossel' ? 0 : undefined,
       }}
     >
-      <div className="relative mb-2.5">
+      {/* Caderno físico flutuando diretamente sobre a grade de pontos */}
+      <div className="relative w-full p-2.5 sm:p-3">
         <button
           type="button"
           onClick={() => onOpen(book)}
-          title={book.title}
           aria-label={`Abrir ${book.title}`}
-          className="block w-full overflow-hidden rounded-lg border kt-transition group-hover:scale-[1.02]"
+          className="kt-transition block w-full cursor-pointer text-left focus-visible:outline-2 focus-visible:outline-[var(--kt-accent)] focus-visible:outline-offset-4 group-hover:-translate-y-1.5 group-hover:scale-[1.02]"
           style={{
-            aspectRatio: '3 / 4',
-            borderColor: 'var(--kt-border)',
-            backgroundColor: 'var(--kt-surface-elevated)',
+            borderRadius: '4px 12px 12px 4px',
           }}
         >
-          {book.coverDataUrl ? (
-            <img
-              src={book.coverDataUrl}
-              alt={`Capa de ${book.title}`}
-              className="h-full w-full object-cover"
-              loading="lazy"
-            />
-          ) : (
-            <div className="flex h-full w-full flex-col items-center justify-center gap-2 p-3 text-center">
-              <BookOpen size={24} strokeWidth={1.5} style={{ color: 'var(--kt-text-muted)' }} />
-              <span className="line-clamp-3 text-xs" style={{ color: 'var(--kt-text-muted)' }}>
-                {book.title}
-              </span>
-            </div>
-          )}
+          <NotebookCover
+            book={book}
+            annotationSummary={annotationSummary}
+            size="sm"
+          />
         </button>
 
-        {/* Ações discretas no canto superior da capa */}
-        <div className="absolute top-1.5 right-1.5 flex items-center gap-1 opacity-0 kt-transition group-hover:opacity-100 focus-within:opacity-100">
-          <button
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation();
-              onTogglePin(book);
-            }}
-            aria-label={book.isPinned ? `Desafixar ${book.title}` : `Fixar ${book.title}`}
-            title={book.isPinned ? 'Desafixar' : 'Fixar'}
-            className="flex h-7 w-7 items-center justify-center rounded-md border backdrop-blur-sm"
-            style={{
-              backgroundColor: 'var(--kt-surface)',
-              borderColor: 'var(--kt-border)',
-              color: book.isPinned ? 'var(--kt-accent)' : 'var(--kt-text)',
-            }}
-          >
-            <Pin size={13} strokeWidth={1.75} />
-          </button>
+        {/* Indicadores discretos de fixado/favorito no canto superior esquerdo */}
+        {(book.isPinned || book.isFavorite) && (
+          <div className="pointer-events-none absolute top-4.5 left-5.5 z-20 flex items-center gap-1 kt-transition group-hover:opacity-0">
+            {book.isPinned && (
+              <span
+                className="flex h-6 w-6 items-center justify-center rounded-md border shadow-sm backdrop-blur-sm"
+                style={{
+                  backgroundColor: 'color-mix(in srgb, var(--kt-surface) 90%, transparent)',
+                  borderColor: 'var(--kt-border)',
+                  color: 'var(--kt-accent)',
+                }}
+              >
+                <Pin size={11} strokeWidth={1.9} />
+              </span>
+            )}
+            {book.isFavorite && (
+              <span
+                className="flex h-6 w-6 items-center justify-center rounded-md border shadow-sm backdrop-blur-sm"
+                style={{
+                  backgroundColor: 'color-mix(in srgb, var(--kt-surface) 90%, transparent)',
+                  borderColor: 'var(--kt-border)',
+                  color: 'var(--kt-accent)',
+                }}
+              >
+                <Star size={11} strokeWidth={1.9} fill="currentColor" />
+              </span>
+            )}
+          </div>
+        )}
+
+        {/* Ações rápidas discretas reveladas apenas ao passar o mouse (botão direito também abre Inspecionar) */}
+        <div className="absolute top-4.5 right-4.5 z-20 flex items-center gap-1 opacity-0 kt-transition group-hover:opacity-100 focus-within:opacity-100">
           <button
             type="button"
             onClick={(e) => {
@@ -369,16 +388,16 @@ export const BookCard: React.FC<BookCardProps> = ({
                 : `Favoritar ${book.title}`
             }
             title={book.isFavorite ? 'Remover dos favoritos' : 'Favoritar'}
-            className="flex h-7 w-7 items-center justify-center rounded-md border backdrop-blur-sm"
+            className="kt-btn flex h-7 w-7 items-center justify-center rounded-md border shadow-sm backdrop-blur-sm"
             style={{
-              backgroundColor: 'var(--kt-surface)',
+              backgroundColor: 'color-mix(in srgb, var(--kt-surface) 92%, transparent)',
               borderColor: 'var(--kt-border)',
               color: book.isFavorite ? 'var(--kt-accent)' : 'var(--kt-text)',
             }}
           >
             <Star
-              size={13}
-              strokeWidth={1.75}
+              size={12}
+              strokeWidth={1.85}
               fill={book.isFavorite ? 'currentColor' : 'none'}
             />
           </button>
@@ -390,101 +409,30 @@ export const BookCard: React.FC<BookCardProps> = ({
             }}
             aria-label={`Opções de ${book.title}`}
             title="Opções do livro e capa"
-            className="flex h-7 w-7 items-center justify-center rounded-md border backdrop-blur-sm"
+            className="kt-btn flex h-7 w-7 items-center justify-center rounded-md border shadow-sm backdrop-blur-sm"
             style={{
-              backgroundColor: 'var(--kt-surface)',
+              backgroundColor: 'color-mix(in srgb, var(--kt-surface) 92%, transparent)',
               borderColor: 'var(--kt-border)',
               color: 'var(--kt-text)',
             }}
           >
-            <MoreHorizontal size={13} strokeWidth={1.75} />
+            <MoreHorizontal size={12} strokeWidth={1.85} />
           </button>
         </div>
-
-        {(book.isPinned || book.isFavorite) && (
-          <div className="pointer-events-none absolute top-1.5 left-1.5 flex items-center gap-1 group-hover:opacity-0 kt-transition">
-            {book.isPinned && (
-              <span
-                className="flex h-6 w-6 items-center justify-center rounded-md border"
-                style={{
-                  backgroundColor: 'var(--kt-surface)',
-                  borderColor: 'var(--kt-border)',
-                  color: 'var(--kt-accent)',
-                }}
-              >
-                <Pin size={12} strokeWidth={1.75} />
-              </span>
-            )}
-            {book.isFavorite && (
-              <span
-                className="flex h-6 w-6 items-center justify-center rounded-md border"
-                style={{
-                  backgroundColor: 'var(--kt-surface)',
-                  borderColor: 'var(--kt-border)',
-                  color: 'var(--kt-accent)',
-                }}
-              >
-                <Star size={12} strokeWidth={1.75} fill="currentColor" />
-              </span>
-            )}
-          </div>
-        )}
       </div>
 
-      {visibility.showTitle && (
-        <div className="relative">
-          <button
-            type="button"
-            onClick={() => onOpen(book)}
-            title={book.title}
-            className="block w-full text-left"
-          >
-            <div className="line-clamp-2 text-sm font-medium leading-snug">
-              {book.title}
-            </div>
-          </button>
-          {/* Revela título completo no hover para distinguir volumes com capas semelhantes */}
-          <div
-            role="tooltip"
-            className="pointer-events-none absolute bottom-full left-0 z-30 mb-1.5 hidden w-60 rounded-lg border px-2.5 py-2 text-xs leading-snug shadow-lg group-hover:block"
-            style={{
-              backgroundColor: 'var(--kt-surface-elevated)',
-              borderColor: 'var(--kt-border)',
-              color: 'var(--kt-text)',
-            }}
-          >
-            {book.title}
-          </div>
-        </div>
-      )}
-
-      {(visibility.showProgress || visibility.showLastRead) && (
-        <div className="mt-auto pt-2 space-y-1.5">
-          <div
-            className="flex items-center gap-1.5 text-[11px] font-mono-tabular"
-            style={{ color: 'var(--kt-text-muted)' }}
-          >
-            {visibility.showProgress && <span>{progress}%</span>}
-            {visibility.showProgress && visibility.showLastRead && (
-              <span aria-hidden="true">·</span>
-            )}
-            {visibility.showLastRead && <span className="truncate">{lastReadText}</span>}
-          </div>
-
-          {visibility.showProgress && (
-            <div
-              className="h-1 w-full overflow-hidden rounded-full"
-              style={{ backgroundColor: 'var(--kt-surface-elevated)' }}
-            >
-              <div
-                className="h-full rounded-full kt-transition"
-                style={{
-                  width: `${progress}%`,
-                  backgroundColor: 'var(--kt-accent)',
-                }}
-              />
-            </div>
-          )}
+      {/* Descrição simples (nome do livro) revelada ao passar o mouse */}
+      {visibility.showTitle && !suppressTooltip && (
+        <div
+          role="tooltip"
+          className="kt-transition pointer-events-none absolute top-full left-1/2 z-40 mt-1 w-max max-w-[220px] -translate-x-1/2 translate-y-1 rounded-lg border px-2.5 py-1.5 text-center text-xs font-medium leading-snug opacity-100 shadow-xl backdrop-blur-md md:opacity-0 md:group-hover:translate-y-0 md:group-hover:opacity-100 md:group-focus-within:translate-y-0 md:group-focus-within:opacity-100"
+          style={{
+            backgroundColor: 'color-mix(in srgb, var(--kt-surface-elevated) 95%, transparent)',
+            borderColor: 'var(--kt-border)',
+            color: 'var(--kt-text)',
+          }}
+        >
+          {book.title}
         </div>
       )}
     </article>

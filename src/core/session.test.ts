@@ -125,4 +125,10 @@ test('session manages multiple tabs with max 2 visible (study + reference), pres
   }
   assert.equal(closing.view, 'home');
   assert.equal(closing.tabs.length, 0);
+
+  // Abrir diretamente numa página específica (ex.: resultado de busca da biblioteca)
+  const direct = openBookInStudy(closing, b2, 14);
+  assert.equal(direct.view, 'reader');
+  assert.equal(direct.studyTabId, 'b2');
+  assert.equal(direct.tabReadingStates.b2.currentPage, 14);
 });

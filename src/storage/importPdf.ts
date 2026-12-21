@@ -134,14 +134,23 @@ export async function importPdfFile(
   try {
     const pageCount = pdf.numPages;
     let title = cleanBookTitleFromFileName(file.name);
+    let author: string | undefined;
     try {
       const meta = await pdf.getMetadata();
-      const infoTitle = (meta?.info as { Title?: unknown } | undefined)?.Title;
+      const info = meta?.info as { Title?: unknown; Author?: unknown } | undefined;
+      const infoTitle = info?.Title;
       if (typeof infoTitle === 'string' && infoTitle.trim().length > 2) {
         const trimmed = infoTitle.trim();
         // Evita títulos genéricos gerados por conversores
         if (!/^untitled$/i.test(trimmed) && !/^microsoft word/i.test(trimmed)) {
           title = trimmed;
+        }
+      }
+      const infoAuthor = info?.Author;
+      if (typeof infoAuthor === 'string' && infoAuthor.trim().length > 1) {
+        const trimmedAuthor = infoAuthor.trim();
+        if (!/^unknown$/i.test(trimmedAuthor) && !/^anonymous$/i.test(trimmedAuthor)) {
+          author = trimmedAuthor;
         }
       }
     } catch {
@@ -158,6 +167,7 @@ export async function importPdfFile(
     const book: BookRecord = {
       contentHash,
       title: title || 'Documento sem título',
+      ...(author ? { author } : {}),
       fileName: file.name,
       fileSize: file.size,
       pageCount,

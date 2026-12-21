@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { getPageSurfaceBackground } from '../core/themes';
+import { findMatchingTextRunIndices } from '../core/textNormalization';
 import {
   getPageTextRuns,
   renderPdfPageToCanvas,
@@ -33,7 +34,7 @@ interface PdfPageCanvasProps {
   onTextSelection?: (selection: PdfTextSelectionPayload | null) => void;
 }
 
-export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
+export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(({
   pdf,
   pageNumber,
   widthPx,
@@ -100,6 +101,10 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
         window.clearTimeout(timer);
       }
       controller.abort();
+      // Libera buffer gráfico de vídeo/RAM ao sair do viewport ou desmontar
+      canvas.width = 0;
+      canvas.height = 0;
+      lastRenderedScaleRef.current = null;
     };
   }, [
     pdf,
@@ -113,9 +118,9 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
     shouldRender,
   ]);
 
-  const normalizedSearch = searchQuery.trim().toLocaleLowerCase('pt-BR');
+  const trimmedSearch = searchQuery.trim();
   const needsTextRuns =
-    shouldRender && (selectableText || normalizedSearch.length > 0);
+    shouldRender && (selectableText || trimmedSearch.length > 0);
 
   useEffect(() => {
     if (!needsTextRuns) {
@@ -145,11 +150,10 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
   }, [pdf, pageNumber, rotation, needsTextRuns]);
 
   const searchMatchRuns = useMemo(() => {
-    if (!normalizedSearch || textRuns.length === 0) return [];
-    return textRuns.filter((run) =>
-      run.str.toLocaleLowerCase('pt-BR').includes(normalizedSearch),
-    );
-  }, [normalizedSearch, textRuns]);
+    if (!trimmedSearch || textRuns.length === 0) return [];
+    const hitIndices = findMatchingTextRunIndices(textRuns, trimmedSearch);
+    return hitIndices.map((idx) => textRuns[idx]).filter(Boolean);
+  }, [trimmedSearch, textRuns]);
 
   const handleTextMouseUp = () => {
     if (!selectableText || !onTextSelection || !containerRef.current) return;
@@ -270,4 +274,5 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
       )}
     </div>
   );
-};
+});
+PdfPageCanvas.displayName = 'PdfPageCanvas';

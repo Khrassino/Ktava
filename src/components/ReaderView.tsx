@@ -2,19 +2,23 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowLeft,
   ArrowLeftRight,
+  BookMarked,
   BookOpen,
   Check,
   ChevronLeft,
   ChevronRight,
   Columns2,
+  FileOutput,
   FilePlus2,
   FileText,
+  Hash,
   History,
   Link2,
   Maximize2,
   Minimize2,
   PenTool,
   RotateCw,
+  Search,
   Settings,
   SlidersHorizontal,
   SplitSquareHorizontal,
@@ -30,8 +34,10 @@ import {
   hasDuplicateLink,
   type ConnectionSide,
 } from '../core/blocksAndLinks';
+import { formatPrintedPage, parsePageJumpInput } from '../core/pageNumbering';
 import { loadLinksForBook, saveLink, deleteLink } from '../storage/db';
 import type {
+  AnnotationToolbarLayout,
   AppSettings,
   AppTheme,
   BookReadingState,
@@ -49,7 +55,9 @@ import type {
   WorkspaceSessionState,
 } from '../types/ktava';
 import { AnnotationToolbar } from './AnnotationToolbar';
+import { ExportPdfModal } from './ExportPdfModal';
 import type { PendingLinkDrag } from './LinkOverlaySvg';
+import { PageNumberRulesModal } from './PageNumberRulesModal';
 import {
   ReaderPane,
   type ClipToStudyPayload,
@@ -88,6 +96,7 @@ interface ReaderViewProps {
     readingState: BookReadingState,
   ) => void;
   onUpdateSettings: (next: AppSettings) => void;
+  onUpdateBook: (updated: BookRecord) => Promise<void>;
   onOpenSettings: () => void;
   onOpenPenTest: () => void;
   onReimportRequest: () => void;
@@ -124,6 +133,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   onBackToLibrary,
   onUpdateTabReadingState,
   onUpdateSettings,
+  onUpdateBook,
   onOpenSettings,
   onOpenPenTest,
   onReimportRequest,
@@ -177,6 +187,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const [activeTool, setActiveTool] = useState<DrawingTool>('pen');
   const [showAppearancePopover, setShowAppearancePopover] = useState(false);
   const [showSplitPicker, setShowSplitPicker] = useState(false);
+  const [showPageRulesModal, setShowPageRulesModal] = useState(false);
+  const [showExportModal, setShowExportModal] = useState(false);
+  const [pageJumpPref, setPageJumpPref] = useState<'printed' | 'pdf'>('printed');
   const [isToolbarOverlayOpen, setIsToolbarOverlayOpen] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
 
@@ -240,9 +253,46 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       ? referenceToolbarState
       : studyToolbarState;
 
+  const navBook =
+    effectiveNavRole === 'reference' && referenceBook ? referenceBook : studyBook;
+
+  const hasNavPrintedRules = Boolean(
+    navBook?.pageNumberRules && navBook.pageNumberRules.length > 0,
+  );
+
+  const navPrintedInfo = useMemo(() => {
+    if (!navToolbarState) return null;
+    return formatPrintedPage(
+      navToolbarState.currentPage,
+      navBook?.pageNumberRules,
+    );
+  }, [navToolbarState?.currentPage, navBook?.pageNumberRules]);
+
   const [pageInput, setPageInput] = useState<string>(
     String(studyBook?.readingState.currentPage ?? 1),
   );
+
+  const syncPageInputToCurrent = useCallback(() => {
+    if (!navToolbarState) return;
+    const info = formatPrintedPage(
+      navToolbarState.currentPage,
+      navBook?.pageNumberRules,
+    );
+    if (
+      hasNavPrintedRules &&
+      pageJumpPref === 'printed' &&
+      info.printedLabel
+    ) {
+      setPageInput(info.printedLabel);
+    } else {
+      setPageInput(String(navToolbarState.currentPage));
+    }
+  }, [
+    navToolbarState?.currentPage,
+    navBook?.pageNumberRules,
+    hasNavPrintedRules,
+    pageJumpPref,
+  ]);
 
   const workspaceLinksRef = useRef<LinkRecord[]>([]);
   workspaceLinksRef.current = workspaceLinks;
@@ -261,6 +311,14 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     return map;
   }, [books]);
 
+  const booksByHash = useMemo(() => {
+    const map: Record<string, BookRecord> = {};
+    for (const b of books) {
+      map[b.contentHash] = b;
+    }
+    return map;
+  }, [books]);
+
   const bumpOverlayTick = useCallback(() => {
     setOverlayTick((t) => (t + 1) % 1_000_000);
   }, []);
@@ -274,11 +332,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   }, [isSplitActive]);
 
   useEffect(() => {
-    if (navToolbarState) {
-      setPageInput(String(navToolbarState.currentPage));
-    }
+    syncPageInputToCurrent();
   }, [
-    navToolbarState?.currentPage,
+    syncPageInputToCurrent,
     navToolbarState?.paneRole,
     navToolbarState?.tabId,
   ]);
@@ -833,8 +889,18 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     [settings.penAndMargin.penPresets, updatePenSettings],
   );
 
-  const navBook =
-    effectiveNavRole === 'reference' && referenceBook ? referenceBook : studyBook;
+  const annotationToolbarLayout: AnnotationToolbarLayout =
+    settings.annotationToolbarLayout ?? 'classica';
+
+  const handleChangeToolbarLayout = useCallback(
+    (nextLayout: AnnotationToolbarLayout) => {
+      onUpdateSettings({
+        ...settings,
+        annotationToolbarLayout: nextLayout,
+      });
+    },
+    [settings, onUpdateSettings],
+  );
 
   const effectiveAppearance: PageAppearanceConfig =
     navBook?.readingState.pageAppearanceOverride ?? settings.pageAppearance;
@@ -1271,7 +1337,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 disabled={navToolbarState.currentPage <= 1}
                 aria-label="Página anterior"
                 title="Página anterior"
-                className="flex h-8 w-8 items-center justify-center rounded-md border disabled:opacity-35"
+                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md border disabled:opacity-35"
                 style={{
                   borderColor: 'var(--kt-border)',
                   backgroundColor: 'var(--kt-surface-elevated)',
@@ -1283,37 +1349,88 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               <form
                 onSubmit={(e) => {
                   e.preventDefault();
-                  const parsed = parseInt(pageInput, 10);
-                  if (!Number.isNaN(parsed)) {
-                    getNavPaneHandle()?.jumpToPage(parsed);
+                  const parsed = parsePageJumpInput(
+                    pageInput,
+                    navToolbarState.totalPages,
+                    navBook?.pageNumberRules,
+                    pageJumpPref,
+                  );
+                  if (parsed && parsed.pdfPage !== null) {
+                    getNavPaneHandle()?.jumpToPage(parsed.pdfPage);
                   } else {
-                    setPageInput(String(navToolbarState.currentPage));
+                    syncPageInputToCurrent();
                   }
                 }}
-                className="flex items-center gap-1.5 font-mono-tabular text-xs"
+                className="flex shrink-0 items-center gap-1.5 font-mono-tabular text-xs"
               >
+                {hasNavPrintedRules && (
+                  <button
+                    type="button"
+                    data-testid="page-numbering-mode-btn"
+                    onClick={() =>
+                      setPageJumpPref((prev) =>
+                        prev === 'printed' ? 'pdf' : 'printed',
+                      )
+                    }
+                    title={
+                      pageJumpPref === 'printed'
+                        ? 'Entrada usa numeração impressa (clique para alternar para PDF; prefixe "pdf:" ou "imp:" a qualquer momento)'
+                        : 'Entrada usa página do PDF (clique para alternar para Impressa; prefixe "pdf:" ou "imp:" a qualquer momento)'
+                    }
+                    className="h-8 rounded-md border px-1.5 text-[10px] font-semibold"
+                    style={{
+                      borderColor:
+                        pageJumpPref === 'printed'
+                          ? 'var(--kt-accent)'
+                          : 'var(--kt-border)',
+                      backgroundColor: 'var(--kt-surface-elevated)',
+                      color:
+                        pageJumpPref === 'printed'
+                          ? 'var(--kt-accent)'
+                          : 'var(--kt-text-muted)',
+                    }}
+                  >
+                    {pageJumpPref === 'printed' ? 'Imp.' : 'PDF'}
+                  </button>
+                )}
                 <input
                   type="text"
-                  inputMode="numeric"
                   aria-label="Ir para página"
+                  data-testid="jump-to-page-input"
+                  title={
+                    hasNavPrintedRules
+                      ? 'Aceita página impressa ou do PDF (ex.: 1010, xii, pdf:1042, imp:1010)'
+                      : 'Ir para página do PDF'
+                  }
                   value={pageInput}
                   onChange={(e) => setPageInput(e.target.value)}
                   onBlur={() => {
-                    const parsed = parseInt(pageInput, 10);
-                    if (!Number.isNaN(parsed)) {
-                      getNavPaneHandle()?.jumpToPage(parsed);
+                    const parsed = parsePageJumpInput(
+                      pageInput,
+                      navToolbarState.totalPages,
+                      navBook?.pageNumberRules,
+                      pageJumpPref,
+                    );
+                    if (parsed && parsed.pdfPage !== null) {
+                      getNavPaneHandle()?.jumpToPage(parsed.pdfPage);
                     } else {
-                      setPageInput(String(navToolbarState.currentPage));
+                      syncPageInputToCurrent();
                     }
                   }}
-                  className="h-8 w-14 rounded-md border px-2 text-center text-xs"
+                  className="h-8 w-16 rounded-md border px-2 text-center text-xs"
                   style={{
                     borderColor: 'var(--kt-border)',
                     backgroundColor: 'var(--kt-surface-elevated)',
                   }}
                 />
-                <span style={{ color: 'var(--kt-text-muted)' }}>
-                  / {navToolbarState.totalPages}
+                <span
+                  data-testid="page-numbering-display"
+                  className="px-1 whitespace-nowrap"
+                  style={{ color: 'var(--kt-text-muted)' }}
+                >
+                  {navPrintedInfo?.printedLabel
+                    ? `Imp. ${navPrintedInfo.printedLabel} · PDF ${navToolbarState.currentPage}/${navToolbarState.totalPages}`
+                    : `PDF ${navToolbarState.currentPage}/${navToolbarState.totalPages}`}
                 </span>
               </form>
 
@@ -1329,7 +1446,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 }
                 aria-label="Próxima página"
                 title="Próxima página"
-                className="flex h-8 w-8 items-center justify-center rounded-md border disabled:opacity-35"
+                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md border disabled:opacity-35"
                 style={{
                   borderColor: 'var(--kt-border)',
                   backgroundColor: 'var(--kt-surface-elevated)',
@@ -1337,6 +1454,28 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               >
                 <ChevronRight size={15} strokeWidth={1.75} />
               </button>
+
+              {navBook && (
+                <button
+                  type="button"
+                  data-testid="open-page-rules-btn"
+                  onClick={() => setShowPageRulesModal(true)}
+                  aria-label="Configurar numeração impressa"
+                  title="Configurar intervalos de numeração impressa"
+                  className="flex h-8 w-8 items-center justify-center rounded-md border"
+                  style={{
+                    borderColor: hasNavPrintedRules
+                      ? 'var(--kt-accent)'
+                      : 'var(--kt-border)',
+                    backgroundColor: 'var(--kt-surface-elevated)',
+                    color: hasNavPrintedRules
+                      ? 'var(--kt-accent)'
+                      : 'var(--kt-text-muted)',
+                  }}
+                >
+                  <Hash size={14} strokeWidth={1.75} />
+                </button>
+              )}
             </div>
           )}
 
@@ -1630,6 +1769,48 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             </div>
           )}
 
+          {navToolbarState && (
+            <>
+              <button
+                type="button"
+                data-testid="toolbar-outline-toggle"
+                onClick={() => getNavPaneHandle()?.toggleOutline()}
+                aria-pressed={navToolbarState.outlineOpen}
+                aria-label="Sumário e marcadores"
+                title="Abrir ou recolher sumário"
+                className="flex h-8 items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium whitespace-nowrap"
+                style={{
+                  borderColor: navToolbarState.outlineOpen
+                    ? 'var(--kt-accent)'
+                    : 'var(--kt-border)',
+                  backgroundColor: 'var(--kt-surface-elevated)',
+                }}
+              >
+                <BookMarked size={14} strokeWidth={1.75} />
+                <span className="hidden lg:inline">Sumário</span>
+              </button>
+
+              <button
+                type="button"
+                data-testid="toolbar-search-toggle"
+                onClick={() => getNavPaneHandle()?.toggleSearch()}
+                aria-pressed={navToolbarState.searchOpen}
+                aria-label="Buscar neste livro"
+                title="Buscar no livro (Ctrl+F)"
+                className="flex h-8 items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium whitespace-nowrap"
+                style={{
+                  borderColor: navToolbarState.searchOpen
+                    ? 'var(--kt-accent)'
+                    : 'var(--kt-border)',
+                  backgroundColor: 'var(--kt-surface-elevated)',
+                }}
+              >
+                <Search size={14} strokeWidth={1.75} />
+                <span className="hidden lg:inline">Buscar</span>
+              </button>
+            </>
+          )}
+
           {/* O botão Anotar pertence EXCLUSIVAMENTE ao lado ESTUDO */}
           {showTool('annotate') && studyToolbarState && (
             <button
@@ -1679,6 +1860,22 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
           <button
             type="button"
+            data-testid="toolbar-export-pdf-btn"
+            onClick={() => setShowExportModal(true)}
+            aria-label="Exportar novo PDF anotado"
+            title="Exportar novo PDF anotado"
+            className="flex h-8 items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium whitespace-nowrap"
+            style={{
+              borderColor: 'var(--kt-border)',
+              backgroundColor: 'var(--kt-surface-elevated)',
+            }}
+          >
+            <FileOutput size={14} strokeWidth={1.75} />
+            <span className="hidden lg:inline">Exportar</span>
+          </button>
+
+          <button
+            type="button"
             onClick={onOpenSettings}
             aria-label="Configurações"
             title="Configurações"
@@ -1694,35 +1891,41 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       </header>
 
       {/* Barra secundária de anotação: vinculada EXCLUSIVAMENTE ao lado ESTUDO */}
-      {studyToolbarState?.annotationMode && (
-        <AnnotationToolbar
-          activeTool={activeTool}
-          penSettings={settings.penAndMargin}
-          accentColor={settings.accentColor}
-          leftMarginRatio={studyToolbarState.leftMarginRatio}
-          rightMarginRatio={studyToolbarState.rightMarginRatio}
-          marginPattern={studyToolbarState.marginPattern}
-          marginBackgroundColor={studyToolbarState.marginBackgroundColor}
-          canUndo={studyToolbarState.canUndo}
-          canRedo={studyToolbarState.canRedo}
-          hasSelection={studyToolbarState.hasSelection}
-          hasUnsavedChanges={studyToolbarState.hasUnsavedChanges}
-          lastSavedAt={studyToolbarState.lastSavedAt}
-          onSelectTool={setActiveTool}
-          onSelectPreset={(idx) => updatePenSettings({ activePresetIndex: idx })}
-          onUpdatePreset={handleUpdatePreset}
-          onUpdatePenSettings={updatePenSettings}
-          onUpdateBookMargins={(patch) =>
-            studyPaneRef.current?.updateBookMargins(patch)
-          }
-          onSaveNow={() => void studyPaneRef.current?.saveNow()}
-          onUndo={() => studyPaneRef.current?.undo()}
-          onRedo={() => studyPaneRef.current?.redo()}
-          onDeleteSelection={() => studyPaneRef.current?.deleteSelection()}
-          onOpenPenTest={onOpenPenTest}
-          onOverlayOpenChange={setIsToolbarOverlayOpen}
-        />
-      )}
+      {studyToolbarState?.annotationMode &&
+        annotationToolbarLayout !== 'contextual' && (
+          <AnnotationToolbar
+            layout={annotationToolbarLayout}
+            onChangeLayout={handleChangeToolbarLayout}
+            anchorSide={session.studyPaneSide}
+            isSplitMode={isSplitActive}
+            splitRatio={splitRatio}
+            activeTool={activeTool}
+            penSettings={settings.penAndMargin}
+            accentColor={settings.accentColor}
+            leftMarginRatio={studyToolbarState.leftMarginRatio}
+            rightMarginRatio={studyToolbarState.rightMarginRatio}
+            marginPattern={studyToolbarState.marginPattern}
+            marginBackgroundColor={studyToolbarState.marginBackgroundColor}
+            canUndo={studyToolbarState.canUndo}
+            canRedo={studyToolbarState.canRedo}
+            hasSelection={studyToolbarState.hasSelection}
+            hasUnsavedChanges={studyToolbarState.hasUnsavedChanges}
+            lastSavedAt={studyToolbarState.lastSavedAt}
+            onSelectTool={setActiveTool}
+            onSelectPreset={(idx) => updatePenSettings({ activePresetIndex: idx })}
+            onUpdatePreset={handleUpdatePreset}
+            onUpdatePenSettings={updatePenSettings}
+            onUpdateBookMargins={(patch) =>
+              studyPaneRef.current?.updateBookMargins(patch)
+            }
+            onSaveNow={() => void studyPaneRef.current?.saveNow()}
+            onUndo={() => studyPaneRef.current?.undo()}
+            onRedo={() => studyPaneRef.current?.redo()}
+            onDeleteSelection={() => studyPaneRef.current?.deleteSelection()}
+            onOpenPenTest={onOpenPenTest}
+            onOverlayOpenChange={setIsToolbarOverlayOpen}
+          />
+        )}
 
       {/* Barra guiada da Etapa 2 de "Criar ligação": marcar destino na CONSULTA */}
       {linkCreation && linkCreation.targetBookHash && (
@@ -1886,6 +2089,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               isGlobalUiOverlayOpen={
                 showAppearancePopover ||
                 showSplitPicker ||
+                showPageRulesModal ||
+                showExportModal ||
                 isToolbarOverlayOpen ||
                 Boolean(linkCreation && !linkCreation.targetBookHash)
               }
@@ -1961,6 +2166,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               onToggleReferenceAnnotations={onToggleReferenceAnnotations}
               onReturnPreviousReference={onPopReferenceHistory}
               onCloseReferencePane={onCloseReferencePane}
+              onUpdateBook={onUpdateBook}
             />
           </div>
         )}
@@ -2017,6 +2223,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 isGlobalUiOverlayOpen={
                   showAppearancePopover ||
                   showSplitPicker ||
+                  showPageRulesModal ||
+                  showExportModal ||
                   isToolbarOverlayOpen ||
                   Boolean(linkCreation && !linkCreation.targetBookHash)
                 }
@@ -2094,6 +2302,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 onToggleReferenceAnnotations={onToggleReferenceAnnotations}
                 onReturnPreviousReference={onPopReferenceHistory}
                 onCloseReferencePane={onCloseReferencePane}
+                onUpdateBook={onUpdateBook}
               />
             </div>
 
@@ -2119,6 +2328,42 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             />
           </>
         )}
+
+        {studyToolbarState?.annotationMode &&
+          annotationToolbarLayout === 'contextual' && (
+            <AnnotationToolbar
+              layout="contextual"
+              onChangeLayout={handleChangeToolbarLayout}
+              anchorSide={session.studyPaneSide}
+              isSplitMode={isSplitActive}
+              splitRatio={splitRatio}
+              activeTool={activeTool}
+              penSettings={settings.penAndMargin}
+              accentColor={settings.accentColor}
+              leftMarginRatio={studyToolbarState.leftMarginRatio}
+              rightMarginRatio={studyToolbarState.rightMarginRatio}
+              marginPattern={studyToolbarState.marginPattern}
+              marginBackgroundColor={studyToolbarState.marginBackgroundColor}
+              canUndo={studyToolbarState.canUndo}
+              canRedo={studyToolbarState.canRedo}
+              hasSelection={studyToolbarState.hasSelection}
+              hasUnsavedChanges={studyToolbarState.hasUnsavedChanges}
+              lastSavedAt={studyToolbarState.lastSavedAt}
+              onSelectTool={setActiveTool}
+              onSelectPreset={(idx) => updatePenSettings({ activePresetIndex: idx })}
+              onUpdatePreset={handleUpdatePreset}
+              onUpdatePenSettings={updatePenSettings}
+              onUpdateBookMargins={(patch) =>
+                studyPaneRef.current?.updateBookMargins(patch)
+              }
+              onSaveNow={() => void studyPaneRef.current?.saveNow()}
+              onUndo={() => studyPaneRef.current?.undo()}
+              onRedo={() => studyPaneRef.current?.redo()}
+              onDeleteSelection={() => studyPaneRef.current?.deleteSelection()}
+              onOpenPenTest={onOpenPenTest}
+              onOverlayOpenChange={setIsToolbarOverlayOpen}
+            />
+          )}
       </div>
 
       {/* Modal Etapa 1 de "Criar ligação": escolher livro aberto, fechado ou mesmo livro */}
@@ -2242,6 +2487,39 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             </div>
           </div>
         </div>
+      )}
+      {showPageRulesModal && navBook && navToolbarState && (
+        <PageNumberRulesModal
+          isOpen={showPageRulesModal}
+          bookTitle={navBook.title}
+          totalPages={navToolbarState.totalPages}
+          currentPdfPage={navToolbarState.currentPage}
+          rules={navBook.pageNumberRules ?? []}
+          onSaveRules={(nextRules) => {
+            void onUpdateBook({ ...navBook, pageNumberRules: nextRules });
+          }}
+          onClose={() => setShowPageRulesModal(false)}
+        />
+      )}
+
+      {showExportModal && (navBook || studyBook) && (
+        <ExportPdfModal
+          isOpen={showExportModal}
+          book={navBook ?? studyBook}
+          booksByHash={booksByHash}
+          currentPage={
+            navToolbarState?.currentPage ??
+            (navBook ?? studyBook)!.readingState.currentPage
+          }
+          appearance={effectiveAppearance}
+          effectiveTheme={effectiveTheme}
+          settings={settings}
+          onBeforeExport={async () => {
+            await studyPaneRef.current?.flushPendingEdits();
+            await flushWorkspaceLinks();
+          }}
+          onClose={() => setShowExportModal(false)}
+        />
       )}
     </div>
   );

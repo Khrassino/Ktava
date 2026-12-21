@@ -18,6 +18,12 @@
   --kt-text-muted: #9a9aa6;
   --kt-accent: #c47f2c;
   --kt-accent-contrast: #ffffff;
+  --kt-hover-bg: color-mix(in srgb, var(--kt-text) 7%, transparent);
+  --kt-hover-bg-strong: color-mix(in srgb, var(--kt-text) 12%, transparent);
+  --kt-hover-border: color-mix(in srgb, var(--kt-accent) 48%, var(--kt-border));
+  --kt-accent-soft: color-mix(in srgb, var(--kt-accent) 14%, transparent);
+  --kt-accent-ring: color-mix(in srgb, var(--kt-accent) 32%, transparent);
+  --kt-ease-out: cubic-bezier(0.22, 1, 0.36, 1);
   --kt-cover-min-px: 170px;
   --kt-list-thumb-px: 56px;
   --kt-anim-ms: 200ms;
@@ -57,10 +63,220 @@ body,
   font-variant-numeric: tabular-nums;
 }
 
+@keyframes kt-backdrop-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes kt-modal-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.975);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes kt-tab-panel-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
 .kt-transition {
-  transition-property: transform, opacity;
+  transition-property: transform, opacity, background-color, border-color, color, box-shadow;
   transition-duration: var(--kt-anim-ms);
-  transition-timing-function: cubic-bezier(0.16, 1, 0.3, 1);
+  transition-timing-function: var(--kt-ease-out);
+}
+
+.kt-backdrop {
+  animation: kt-backdrop-in calc(var(--kt-anim-ms) * 0.9) var(--kt-ease-out) both;
+}
+
+.kt-modal-panel {
+  animation: kt-modal-in calc(var(--kt-anim-ms) * 1.15) var(--kt-ease-out) both;
+  will-change: transform, opacity;
+}
+
+.kt-tab-panel {
+  animation: kt-tab-panel-in calc(var(--kt-anim-ms) * 1.05) var(--kt-ease-out) both;
+}
+
+.kt-btn {
+  transition-property: transform, opacity, background-color, border-color, color, box-shadow;
+  transition-duration: var(--kt-anim-ms);
+  transition-timing-function: var(--kt-ease-out);
+  cursor: pointer;
+}
+
+.kt-btn:not(:disabled):hover {
+  background-color: var(--kt-hover-bg-strong) !important;
+  border-color: var(--kt-hover-border) !important;
+  color: var(--kt-text) !important;
+  box-shadow: 0 2px 8px -2px rgba(0, 0, 0, 0.24);
+}
+
+.kt-btn:not(:disabled):active {
+  transform: scale(0.975);
+}
+
+.kt-btn:focus-visible {
+  outline: 2px solid var(--kt-accent);
+  outline-offset: 2px;
+}
+
+.kt-btn-primary {
+  transition-property: transform, opacity, filter, box-shadow;
+  transition-duration: var(--kt-anim-ms);
+  transition-timing-function: var(--kt-ease-out);
+  cursor: pointer;
+}
+
+.kt-btn-primary:not(:disabled):hover {
+  filter: brightness(1.08);
+  transform: translateY(-1px);
+  box-shadow: 0 6px 18px -6px var(--kt-accent-ring), 0 2px 6px rgba(0, 0, 0, 0.25);
+}
+
+.kt-btn-primary:not(:disabled):active {
+  transform: translateY(0) scale(0.98);
+  filter: brightness(0.97);
+}
+
+.kt-btn-primary:focus-visible {
+  outline: 2px solid var(--kt-accent);
+  outline-offset: 2px;
+}
+
+.kt-option {
+  position: relative;
+  transition-property: transform, opacity, background-color, border-color, color, box-shadow;
+  transition-duration: var(--kt-anim-ms);
+  transition-timing-function: var(--kt-ease-out);
+  cursor: pointer;
+}
+
+.kt-option:not(:disabled):hover {
+  border-color: var(--kt-hover-border) !important;
+  transform: translateY(-1px);
+  box-shadow:
+    0 0 0 1px color-mix(in srgb, var(--kt-accent) 28%, transparent),
+    0 6px 16px -8px rgba(0, 0, 0, 0.35);
+}
+
+.kt-option[data-surface-tint="true"]:not(:disabled):hover {
+  background-color: var(--kt-hover-bg-strong) !important;
+}
+
+.kt-option:not(:disabled):active {
+  transform: translateY(0) scale(0.985);
+}
+
+.kt-option:focus-visible {
+  outline: 2px solid var(--kt-accent);
+  outline-offset: 2px;
+}
+
+.kt-option-row {
+  border: 1px solid transparent;
+  transition-property: background-color, border-color, transform, box-shadow;
+  transition-duration: var(--kt-anim-ms);
+  transition-timing-function: var(--kt-ease-out);
+}
+
+.kt-option-row:hover {
+  background-color: var(--kt-hover-bg) !important;
+  border-color: color-mix(in srgb, var(--kt-accent) 32%, var(--kt-border)) !important;
+}
+
+.kt-option-row:focus-within {
+  border-color: var(--kt-hover-border) !important;
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--kt-accent) 22%, transparent);
+}
+
+.kt-card {
+  transition-property: transform, border-color, background-color, box-shadow;
+  transition-duration: var(--kt-anim-ms);
+  transition-timing-function: var(--kt-ease-out);
+}
+
+.kt-card:hover {
+  border-color: var(--kt-hover-border) !important;
+  transform: translateY(-2px);
+  box-shadow:
+    0 10px 24px -12px rgba(0, 0, 0, 0.42),
+    0 0 0 1px color-mix(in srgb, var(--kt-accent) 22%, transparent);
+}
+
+.kt-table-row {
+  transition: background-color var(--kt-anim-ms) var(--kt-ease-out);
+}
+
+.kt-table-row:hover {
+  background-color: var(--kt-hover-bg);
+}
+
+.kt-add-tile {
+  transition-property: transform, border-color, background-color, box-shadow;
+  transition-duration: var(--kt-anim-ms);
+  transition-timing-function: var(--kt-ease-out);
+  cursor: pointer;
+}
+
+.kt-add-tile:not(:disabled):hover {
+  border-color: var(--kt-hover-border) !important;
+  background-color: var(--kt-accent-soft) !important;
+  transform: translateY(-2px);
+  box-shadow: 0 10px 24px -14px var(--kt-accent-ring);
+}
+
+.kt-sidebar-item {
+  transition-property: background-color, border-color, color, transform;
+  transition-duration: var(--kt-anim-ms);
+  transition-timing-function: var(--kt-ease-out);
+  cursor: pointer;
+}
+
+.kt-sidebar-item:not([data-active="true"]):hover {
+  background-color: var(--kt-hover-bg) !important;
+  color: var(--kt-text) !important;
+}
+
+.kt-sidebar-item:active {
+  transform: scale(0.985);
+}
+
+.kt-nav-item {
+  position: relative;
+  z-index: 1;
+  transition-property: color, transform;
+  transition-duration: var(--kt-anim-ms);
+  transition-timing-function: var(--kt-ease-out);
+  cursor: pointer;
+}
+
+.kt-nav-item:hover {
+  color: var(--kt-text) !important;
+}
+
+.kt-nav-item:active {
+  transform: scale(0.985);
+}
+
+.kt-nav-item:focus-visible {
+  outline: 2px solid var(--kt-accent);
+  outline-offset: -2px;
 }
 
 [data-animations="desativada"] *,
@@ -70,12 +286,26 @@ body,
   animation-duration: 0ms !important;
 }
 
+[data-animations="desativada"] .kt-option:hover,
+[data-animations="desativada"] .kt-btn-primary:hover,
+[data-animations="desativada"] .kt-card:hover,
+[data-animations="desativada"] .kt-add-tile:hover {
+  transform: none;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
   *::after {
     transition-duration: 0ms !important;
     animation-duration: 0ms !important;
+  }
+
+  .kt-option:hover,
+  .kt-btn-primary:hover,
+  .kt-card:hover,
+  .kt-add-tile:hover {
+    transform: none;
   }
 }
 

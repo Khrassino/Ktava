@@ -9,6 +9,8 @@ import React, {
   useState,
 } from 'react';
 import {
+  AlertCircle,
+  BookMarked,
   BookmarkPlus,
   BookOpen,
   ChevronDown,
@@ -18,6 +20,9 @@ import {
   EyeOff,
   FilePlus2,
   History,
+  List,
+  Pause,
+  Play,
   Search,
   X,
 } from 'lucide-react';
@@ -31,6 +36,15 @@ import {
   type NormRect,
 } from '../core/blocksAndLinks';
 import { recordDiagnostic } from '../core/diagnostics';
+import { formatCompactPageBadge } from '../core/pageNumbering';
+import {
+  assemblePdfTextItems,
+  extractSearchExcerpt,
+  isRtlText,
+  normalizeForSearch,
+  sanitizeOutlineTitle,
+  type PdfRawTextItem,
+} from '../core/textNormalization';
 import {
   clampPdfZoom,
   computePinchZoom,
@@ -42,18 +56,22 @@ import {
 } from '../core/zoom';
 import {
   loadAsset,
+  loadBookSearchIndex,
   loadPageAnnotation,
   loadPdfBuffer,
   saveAsset,
   savePageAnnotation,
+  saveSearchIndexPages,
 } from '../storage/db';
 import {
   destroyPdfDocument,
+  extractPdfOutline,
   openPdfDocument,
-  searchPdfDocumentText,
   type PdfDocument,
   type PdfSearchMatch,
 } from '../pdf/pdfEngine';
+import { searchIndexer } from '../pdf/searchIndexer';
+import { useSearchIndexerSnapshot } from '../hooks/useSearchIndexerSnapshot';
 import type {
   AppSettings,
   AppTheme,
@@ -65,16 +83,20 @@ import type {
   LinkEndpoint,
   LinkPickTargetKind,
   LinkRecord,
+  ManualOutlineItem,
   MarginPattern,
+  OutlineNode,
   PageAnnotationRecord,
   PageAppearanceConfig,
   PaneRole,
   PdfAnchorRecord,
+  SearchIndexPageRecord,
   StrokeRecord,
   StudyPaneSide,
   ZoomMode,
 } from '../types/ktava';
 import { AnnotatedPageBand } from './AnnotatedPageBand';
+import { BookOutlineDrawer } from './BookOutlineDrawer';
 import { LinkOverlaySvg, type PendingLinkDrag } from './LinkOverlaySvg';
 import { RadialToolMenu } from './RadialToolMenu';
 
@@ -126,6 +148,8 @@ export interface PaneToolbarState {
   hasSelection: boolean;
   hasUnsavedChanges: boolean;
   lastSavedAt: number | null;
+  outlineOpen: boolean;
+  searchOpen: boolean;
 }
 
 export interface PaneStageMetrics {
@@ -176,6 +200,8 @@ export interface ReaderPaneHandle {
   clearPaneSelections: () => void;
   pushLinkHistory: (added: LinkRecord[], removed: LinkRecord[]) => void;
   getStageMetrics: () => PaneStageMetrics;
+  toggleOutline: () => void;
+  toggleSearch: () => void;
 }
 
 interface ReaderPaneProps {
@@ -241,6 +267,7 @@ interface ReaderPaneProps {
   onToggleReferenceAnnotations?: () => void;
   onReturnPreviousReference?: () => void;
   onCloseReferencePane?: () => void;
+  onUpdateBook?: (updated: BookRecord) => Promise<void> | void;
 }
 
 function makeLocalId(prefix: string): string {
@@ -318,6 +345,7 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
       onToggleReferenceAnnotations,
       onReturnPreviousReference,
       onCloseReferencePane,
+      onUpdateBook,
     },
     ref,
   ) => {
@@ -344,14 +372,24 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
     }>({ width: 800, height: 700 });
     const [showBookSwitcher, setShowBookSwitcher] = useState(false);
 
-    // Estado exclusivo da CONSULTA: busca sob demanda e recorte para ESTUDO
+    // Estado de sumário e busca (disponíveis em ESTUDO e CONSULTA)
+    const [pdfOutline, setPdfOutline] = useState<OutlineNode[]>([]);
+    const [isLoadingOutline, setIsLoadingOutline] = useState(false);
+    const [showOutlineDrawer, setShowOutlineDrawer] = useState(false);
+
     const [showSearchBar, setShowSearchBar] = useState(false);
+    const [showSearchResultsList, setShowSearchResultsList] = useState(true);
     const [searchInput, setSearchInput] = useState('');
     const [activeSearchQuery, setActiveSearchQuery] = useState('');
     const [searchMatches, setSearchMatches] = useState<PdfSearchMatch[]>([]);
     const [searchMatchIdx, setSearchMatchIdx] = useState(0);
+    const [searchScannedPagesCount, setSearchScannedPagesCount] = useState(0);
     const [isSearching, setIsSearching] = useState(false);
     const [isClipToStudyActive, setIsClipToStudyActive] = useState(false);
+
+    const indexerSnapshot = useSearchIndexerSnapshot();
+    const bookIndexProgress = indexerSnapshot.byBook[book.contentHash];
+    const searchInputRef = useRef<HTMLInputElement | null>(null);
 
     const [localCurveLinkIds, setLocalCurveLinkIds] = useState<Set<string>>(
       () => new Set(),
@@ -394,6 +432,8 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
 
     const scrollContainerRef = useRef<HTMLDivElement | null>(null);
     const pagesStageRef = useRef<HTMLDivElement | null>(null);
+    const activePdfDocRef = useRef<PdfDocument | null>(null);
+    const scrollRafRef = useRef<number | null>(null);
     const hasRestoredScrollRef = useRef(false);
     const loadedBookHashRef = useRef<string | null>(null);
     const initialReadingStateRef = useRef(initialReadingState);
@@ -443,6 +483,7 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
       setActiveSearchQuery('');
       setSearchMatches([]);
       setSearchMatchIdx(0);
+      setSearchScannedPagesCount(0);
       setIsClipToStudyActive(false);
     }, [tabId]);
 
@@ -457,6 +498,7 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
       assetUrlsRef.current = {};
       setAssetUrls({});
       setPageAnnotations({});
+      setPdfOutline([]);
       setUndoStack([]);
       setRedoStack([]);
       setHasUnsavedChanges(false);
@@ -473,16 +515,20 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
       setAutoFocusBlockId(null);
       setRadialMenuPos(null);
       if (!isReadOnly) {
-        setShowSearchBar(false);
         setIsClipToStudyActive(false);
       }
     }, [isReadOnly]);
 
-    // Carrega PDF deste painel com AbortController
+    // Carrega PDF deste painel com AbortController e rastreamento único de destruição
     useEffect(() => {
       let cancelled = false;
       const ac = new AbortController();
-      let loadedDoc: PdfDocument | null = null;
+
+      if (activePdfDocRef.current) {
+        const prevDoc = activePdfDocRef.current;
+        activePdfDocRef.current = null;
+        void destroyPdfDocument(prevDoc);
+      }
 
       setLoadStatus('loading');
       loadedBookHashRef.current = null;
@@ -510,7 +556,7 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
             await destroyPdfDocument(doc);
             return;
           }
-          loadedDoc = doc;
+          activePdfDocRef.current = doc;
           const firstPage = await doc.getPage(1);
           try {
             const vp = firstPage.getViewport({ scale: 1 });
@@ -527,6 +573,18 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
           setPdfDoc(doc);
           loadedBookHashRef.current = book.contentHash;
           setLoadStatus('ready');
+          setIsLoadingOutline(true);
+          void extractPdfOutline(doc, ac.signal)
+            .then((outline) => {
+              if (!cancelled && !ac.signal.aborted) {
+                setPdfOutline(outline);
+              }
+            })
+            .finally(() => {
+              if (!cancelled) {
+                setIsLoadingOutline(false);
+              }
+            });
         } catch (err) {
           if (!cancelled) {
             const msg =
@@ -546,8 +604,10 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
       return () => {
         cancelled = true;
         ac.abort();
-        if (loadedDoc) {
-          void destroyPdfDocument(loadedDoc);
+        if (activePdfDocRef.current) {
+          const docToClose = activePdfDocRef.current;
+          activePdfDocRef.current = null;
+          void destroyPdfDocument(docToClose);
         }
       };
     }, [book.contentHash]);
@@ -564,7 +624,13 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
         if (perm === 'granted') {
           const file = await pendingHandle.getFile();
           const buf = await file.arrayBuffer();
+          if (activePdfDocRef.current) {
+            const prevDoc = activePdfDocRef.current;
+            activePdfDocRef.current = null;
+            void destroyPdfDocument(prevDoc);
+          }
           const doc = await openPdfDocument(buf);
+          activePdfDocRef.current = doc;
           const firstPage = await doc.getPage(1);
           try {
             const vp = firstPage.getViewport({ scale: 1 });
@@ -580,6 +646,10 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
           setPdfDoc(doc);
           loadedBookHashRef.current = book.contentHash;
           setLoadStatus('ready');
+          setIsLoadingOutline(true);
+          void extractPdfOutline(doc)
+            .then((outline) => setPdfOutline(outline))
+            .finally(() => setIsLoadingOutline(false));
         }
       } catch {
         setLoadError('Permissão negada para ler o arquivo original.');
@@ -724,6 +794,9 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
           URL.revokeObjectURL(url);
         }
         assetUrlsRef.current = {};
+        if (scrollRafRef.current !== null) {
+          window.cancelAnimationFrame(scrollRafRef.current);
+        }
         if (originHighlightTimerRef.current !== null) {
           window.clearTimeout(originHighlightTimerRef.current);
         }
@@ -773,6 +846,29 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
           const merged = { ...nextCache, ...loaded };
           pageAnnotationsRef.current = merged;
           setPageAnnotations(merged);
+
+          if (didEvict && Object.keys(assetUrlsRef.current).length > 0) {
+            const activeAssetIds = new Set<string>();
+            for (const rec of Object.values(merged)) {
+              for (const blk of rec.blocks) {
+                if (blk.assetId) activeAssetIds.add(blk.assetId);
+              }
+            }
+            let revokedAny = false;
+            const nextAssets: Record<string, string> = {};
+            for (const [assetId, url] of Object.entries(assetUrlsRef.current)) {
+              if (activeAssetIds.has(assetId)) {
+                nextAssets[assetId] = url;
+              } else {
+                URL.revokeObjectURL(url);
+                revokedAny = true;
+              }
+            }
+            if (revokedAny) {
+              assetUrlsRef.current = nextAssets;
+              setAssetUrls(nextAssets);
+            }
+          }
         }
       })();
 
@@ -948,6 +1044,9 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
 
     const applyPageSnapshot = useCallback(
       (pageNumber: number, snapshot: PageSnapshot) => {
+        if (!isReadOnly) {
+          searchIndexer.pauseForActivity('writing', 1400);
+        }
         const existing =
           pageAnnotationsRef.current[pageNumber] ??
           createEmptyPageAnnotation(book.contentHash, pageNumber);
@@ -970,7 +1069,7 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
         }
         scheduleDirtySave(book.contentHash);
       },
-      [book.contentHash, scheduleDirtySave],
+      [isReadOnly, book.contentHash, scheduleDirtySave],
     );
 
     const pushHistoryEntry = useCallback((entry: HistoryEntry) => {
@@ -1034,6 +1133,7 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
     const handlePreviewBlockUpdate = useCallback(
       (pageNumber: number, blockId: string, patch: Partial<BlockRecord>) => {
         if (isReadOnly) return;
+        searchIndexer.pauseForActivity('writing', 1400);
         const existing =
           pageAnnotationsRef.current[pageNumber] ??
           createEmptyPageAnnotation(book.contentHash, pageNumber);
@@ -1759,7 +1859,26 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
       handleCreateBlock,
     ]);
 
-    // Pesquisa sob demanda dentro da CONSULTA
+    // Atalho Ctrl+F para abrir/focar busca no painel em foco (ESTUDO ou CONSULTA)
+    useEffect(() => {
+      if (!isFocused) return;
+      const onFindKeyDown = (e: KeyboardEvent) => {
+        const mod = e.ctrlKey || e.metaKey;
+        if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'f') {
+          if (document.querySelector('[role="dialog"]')) return;
+          e.preventDefault();
+          setShowSearchBar(true);
+          window.requestAnimationFrame(() => {
+            searchInputRef.current?.focus();
+            searchInputRef.current?.select();
+          });
+        }
+      };
+      window.addEventListener('keydown', onFindKeyDown);
+      return () => window.removeEventListener('keydown', onFindKeyDown);
+    }, [isFocused]);
+
+    // Pesquisa por índice salvo em segundo plano + extração imediata das páginas ainda não indexadas
     const searchAbortRef = useRef<AbortController | null>(null);
     const runSearch = useCallback(
       async (query: string) => {
@@ -1769,17 +1888,88 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
           setActiveSearchQuery('');
           setSearchMatches([]);
           setSearchMatchIdx(0);
+          setSearchScannedPagesCount(0);
           return;
         }
         const ac = new AbortController();
         searchAbortRef.current = ac;
         setIsSearching(true);
         try {
-          const matches = await searchPdfDocumentText(pdfDoc, trimmed, ac.signal);
+          const cachedRecords = await loadBookSearchIndex(book.contentHash);
           if (ac.signal.aborted) return;
+
+          const byPage = new Map<number, SearchIndexPageRecord>();
+          for (const rec of cachedRecords) {
+            byPage.set(rec.pageNumber, rec);
+          }
+
+          const newRecordsBatch: SearchIndexPageRecord[] = [];
+          const matches: PdfSearchMatch[] = [];
+          let emptyPages = 0;
+
+          for (let p = 1; p <= pdfDoc.numPages; p++) {
+            if (ac.signal.aborted) return;
+            let rec = byPage.get(p);
+            if (!rec) {
+              const page = await pdfDoc.getPage(p);
+              try {
+                const content = await page.getTextContent();
+                const rawText = assemblePdfTextItems(
+                  content.items as PdfRawTextItem[],
+                );
+                const newRec: SearchIndexPageRecord = {
+                  contentHash: book.contentHash,
+                  pageNumber: p,
+                  rawText,
+                  normalizedText: rawText ? normalizeForSearch(rawText) : '',
+                  isRtl: rawText ? isRtlText(rawText) : false,
+                };
+                rec = newRec;
+                newRecordsBatch.push(newRec);
+                if (newRecordsBatch.length >= 12) {
+                  await saveSearchIndexPages(newRecordsBatch.splice(0));
+                }
+              } finally {
+                try {
+                  page.cleanup();
+                } catch {
+                  // Limpeza opcional
+                }
+              }
+            }
+
+            if (!rec || rec.rawText.trim().length === 0) {
+              emptyPages++;
+              continue;
+            }
+            const hit = extractSearchExcerpt(
+              rec.rawText,
+              trimmed,
+              rec.normalizedText,
+            );
+            if (hit) {
+              matches.push({
+                pageNumber: p,
+                snippet: hit.snippet,
+                before: hit.before,
+                match: hit.match,
+                after: hit.after,
+                isRtl: hit.isRtl,
+              });
+            }
+          }
+
+          if (newRecordsBatch.length > 0 && !ac.signal.aborted) {
+            await saveSearchIndexPages(newRecordsBatch);
+            void searchIndexer.refreshBookStats([book]);
+          }
+          if (ac.signal.aborted) return;
+
           setActiveSearchQuery(trimmed);
           setSearchMatches(matches);
           setSearchMatchIdx(0);
+          setSearchScannedPagesCount(emptyPages);
+          setShowSearchResultsList(true);
           if (matches.length > 0) {
             jumpToPage(matches[0].pageNumber);
           }
@@ -1789,7 +1979,91 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
           }
         }
       },
-      [pdfDoc, jumpToPage],
+      [pdfDoc, book, jumpToPage],
+    );
+
+    const navigateSearchMatch = useCallback(
+      (delta: number) => {
+        if (searchMatches.length === 0) return;
+        const nextIdx =
+          (searchMatchIdx + delta + searchMatches.length) %
+          searchMatches.length;
+        setSearchMatchIdx(nextIdx);
+        jumpToPage(searchMatches[nextIdx].pageNumber);
+      },
+      [searchMatches, searchMatchIdx, jumpToPage],
+    );
+
+    // Handlers do sumário e marcadores manuais salvos à parte do PDF
+    const handleRenameOutlineNode = useCallback(
+      (nodeId: string, isManual: boolean, nextTitle: string) => {
+        if (!onUpdateBook) return;
+        const cleanTitle = sanitizeOutlineTitle(nextTitle);
+        if (isManual) {
+          const nextManual = (book.manualOutlineItems ?? []).map((item) =>
+            item.id === nodeId ? { ...item, title: cleanTitle } : item,
+          );
+          void onUpdateBook({ ...book, manualOutlineItems: nextManual });
+        } else {
+          const nextRenames = {
+            ...(book.outlineRenames ?? {}),
+            [nodeId]: cleanTitle,
+          };
+          void onUpdateBook({ ...book, outlineRenames: nextRenames });
+        }
+      },
+      [book, onUpdateBook],
+    );
+
+    const handleResetPdfOutlineRename = useCallback(
+      (nodeId: string) => {
+        if (!onUpdateBook || !book.outlineRenames?.[nodeId]) return;
+        const nextRenames = { ...book.outlineRenames };
+        delete nextRenames[nodeId];
+        void onUpdateBook({ ...book, outlineRenames: nextRenames });
+      },
+      [book, onUpdateBook],
+    );
+
+    const handleAddManualOutlineItem = useCallback(
+      (params: {
+        title: string;
+        pageNumber: number;
+        parentId?: string | null;
+      }) => {
+        if (!onUpdateBook) return;
+        const item: ManualOutlineItem = {
+          id: makeLocalId('bm'),
+          title: sanitizeOutlineTitle(params.title),
+          pageNumber: Math.max(1, Math.min(totalPages, params.pageNumber)),
+          parentId: params.parentId ?? null,
+          createdAt: Date.now(),
+        };
+        const nextManual = [...(book.manualOutlineItems ?? []), item];
+        void onUpdateBook({ ...book, manualOutlineItems: nextManual });
+      },
+      [book, totalPages, onUpdateBook],
+    );
+
+    const handleDeleteManualOutlineItem = useCallback(
+      (itemId: string) => {
+        if (!onUpdateBook) return;
+        const existing = book.manualOutlineItems ?? [];
+        const toRemove = new Set<string>([itemId]);
+        let added = true;
+        while (added) {
+          added = false;
+          for (const item of existing) {
+            if (item.parentId && toRemove.has(item.parentId) && !toRemove.has(item.id)) {
+              toRemove.add(item.id);
+              added = true;
+            }
+          }
+        }
+        const nextManual = existing.filter((item) => !toRemove.has(item.id));
+        void onUpdateBook({ ...book, manualOutlineItems: nextManual });
+      },
+      [book, onUpdateBook],
     );
 
     useEffect(() => {
@@ -1845,41 +2119,46 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
     }, [readingState.viewMode, loadStatus]);
 
     const handleScroll = () => {
-      onPaneOverlayMetricsChange();
-      if (readingState.viewMode !== 'continuous') return;
-      const container = scrollContainerRef.current;
-      if (!container) return;
+      searchIndexer.pauseForActivity('scrolling', 750);
+      if (scrollRafRef.current !== null) return;
+      scrollRafRef.current = window.requestAnimationFrame(() => {
+        scrollRafRef.current = null;
+        onPaneOverlayMetricsChange();
+        if (readingStateRef.current.viewMode !== 'continuous') return;
+        const container = scrollContainerRef.current;
+        if (!container) return;
 
-      const midY = container.scrollTop + container.clientHeight * 0.35;
-      const pageEls =
-        container.querySelectorAll<HTMLElement>('[data-page-number]');
-      let detected = readingState.currentPage;
-      for (const el of pageEls) {
-        const top = el.offsetTop;
-        const bottom = top + el.offsetHeight;
-        if (midY >= top && midY <= bottom + 20) {
-          detected = Number(el.dataset.pageNumber);
-          break;
+        const midY = container.scrollTop + container.clientHeight * 0.35;
+        const pageEls =
+          container.querySelectorAll<HTMLElement>('[data-page-number]');
+        let detected = readingStateRef.current.currentPage;
+        for (const el of pageEls) {
+          const top = el.offsetTop;
+          const bottom = top + el.offsetHeight;
+          if (midY >= top && midY <= bottom + 20) {
+            detected = Number(el.dataset.pageNumber);
+            break;
+          }
         }
-      }
-      const maxScroll = Math.max(
-        1,
-        container.scrollHeight - container.clientHeight,
-      );
-      const ratio = container.scrollTop / maxScroll;
+        const maxScroll = Math.max(
+          1,
+          container.scrollHeight - container.clientHeight,
+        );
+        const ratio = container.scrollTop / maxScroll;
 
-      if (
-        detected === readingStateRef.current.currentPage &&
-        Math.abs(ratio - readingStateRef.current.scrollTopRatio) < 0.004
-      ) {
-        return;
-      }
+        if (
+          detected === readingStateRef.current.currentPage &&
+          Math.abs(ratio - readingStateRef.current.scrollTopRatio) < 0.004
+        ) {
+          return;
+        }
 
-      setReadingState((prev) => ({
-        ...prev,
-        currentPage: detected,
-        scrollTopRatio: ratio,
-      }));
+        setReadingState((prev) => ({
+          ...prev,
+          currentPage: detected,
+          scrollTopRatio: ratio,
+        }));
+      });
     };
 
     // Mantém ponto focal ao atualizar zoom
@@ -2197,6 +2476,8 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
         hasSelection: !isReadOnly && selectedSelection.ids.length > 0,
         hasUnsavedChanges: hasUnsavedChanges || hasDirtyWorkspaceLinks,
         lastSavedAt,
+        outlineOpen: showOutlineDrawer,
+        searchOpen: showSearchBar,
       });
     }, [
       paneRole,
@@ -2223,6 +2504,8 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
       hasUnsavedChanges,
       hasDirtyWorkspaceLinks,
       lastSavedAt,
+      showOutlineDrawer,
+      showSearchBar,
       onPaneStateChange,
     ]);
 
@@ -2480,6 +2763,16 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
             getBandLayoutForPage,
           };
         },
+        toggleOutline: () => setShowOutlineDrawer((v) => !v),
+        toggleSearch: () => {
+          setShowSearchBar((prev) => {
+            const next = !prev;
+            if (next) {
+              window.requestAnimationFrame(() => searchInputRef.current?.focus());
+            }
+            return next;
+          });
+        },
       }),
       [
         paneSlotId,
@@ -2540,7 +2833,17 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
         data-pane-tab-id={tabId}
         data-pane-book-hash={book.contentHash}
         aria-label={`${paneRole === 'study' ? 'Estudo' : 'Consulta'}: ${book.title}`}
-        onPointerDownCapture={() => onFocusPane(paneRole)}
+        onPointerDownCapture={() => {
+          onFocusPane(paneRole);
+          if (!isReadOnly && annotationMode) {
+            searchIndexer.pauseForActivity('writing', 1400);
+          }
+        }}
+        onKeyDownCapture={() => {
+          if (!isReadOnly && annotationMode) {
+            searchIndexer.pauseForActivity('writing', 1400);
+          }
+        }}
         className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
         style={{
           outline:
@@ -2599,32 +2902,65 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
                 className="shrink-0 font-mono-tabular text-[11px]"
                 style={{ color: 'var(--kt-text-muted)' }}
               >
-                p. {readingState.currentPage}/{totalPages}
+                {formatCompactPageBadge(
+                  readingState.currentPage,
+                  totalPages,
+                  book.pageNumberRules,
+                )}
               </span>
             </div>
 
             <div className="flex shrink-0 items-center gap-1">
+              <button
+                type="button"
+                data-testid={`${paneRole}-outline-toggle`}
+                onClick={() => setShowOutlineDrawer((v) => !v)}
+                aria-pressed={showOutlineDrawer}
+                title="Sumário e marcadores deste livro"
+                className="flex h-6 items-center gap-1 rounded border px-1.5 text-[11px] font-medium"
+                style={{
+                  borderColor: showOutlineDrawer
+                    ? 'var(--kt-accent)'
+                    : 'var(--kt-border)',
+                  backgroundColor: 'var(--kt-surface-elevated)',
+                  color: 'var(--kt-text)',
+                }}
+              >
+                <BookMarked size={11} />
+                <span className="hidden lg:inline">Sumário</span>
+              </button>
+
+              <button
+                type="button"
+                data-testid={`${paneRole}-search-toggle`}
+                onClick={() => {
+                  setShowSearchBar((v) => {
+                    const next = !v;
+                    if (next) {
+                      window.requestAnimationFrame(() =>
+                        searchInputRef.current?.focus(),
+                      );
+                    }
+                    return next;
+                  });
+                }}
+                aria-pressed={showSearchBar}
+                title="Pesquisar neste livro (Ctrl+F)"
+                className="flex h-6 items-center gap-1 rounded border px-1.5 text-[11px] font-medium"
+                style={{
+                  borderColor: showSearchBar
+                    ? 'var(--kt-accent)'
+                    : 'var(--kt-border)',
+                  backgroundColor: 'var(--kt-surface-elevated)',
+                  color: 'var(--kt-text)',
+                }}
+              >
+                <Search size={11} />
+                <span className="hidden lg:inline">Pesquisar</span>
+              </button>
+
               {isReadOnly && (
                 <>
-                  <button
-                    type="button"
-                    data-testid="reference-search-toggle"
-                    onClick={() => setShowSearchBar((v) => !v)}
-                    aria-pressed={showSearchBar}
-                    title="Pesquisar no livro em consulta"
-                    className="flex h-6 items-center gap-1 rounded border px-1.5 text-[11px] font-medium"
-                    style={{
-                      borderColor: showSearchBar
-                        ? 'var(--kt-accent)'
-                        : 'var(--kt-border)',
-                      backgroundColor: 'var(--kt-surface-elevated)',
-                      color: 'var(--kt-text)',
-                    }}
-                  >
-                    <Search size={11} />
-                    <span className="hidden lg:inline">Pesquisar</span>
-                  </button>
-
                   <button
                     type="button"
                     data-testid="reference-clip-toggle"
@@ -2803,113 +3139,272 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
           </div>
         )}
 
-        {/* Barra de busca sob demanda da CONSULTA */}
-        {isReadOnly && showSearchBar && (
+        {/* Barra de busca e resultados (disponível em ESTUDO e CONSULTA) */}
+        {showSearchBar && (
           <div
-            data-testid="reference-search-bar"
-            className="flex shrink-0 items-center gap-1.5 border-b px-2.5 py-1.5 text-xs"
+            data-testid={`${paneRole}-search-bar`}
+            className="shrink-0 border-b text-xs"
             style={{
               backgroundColor: 'var(--kt-surface-elevated)',
               borderColor: 'var(--kt-border)',
             }}
           >
-            <Search size={13} style={{ color: 'var(--kt-text-muted)' }} />
-            <input
-              type="text"
-              autoFocus
-              aria-label="Pesquisar texto na Consulta"
-              placeholder="Buscar termo neste livro..."
-              value={searchInput}
-              onChange={(e) => setSearchInput(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') {
-                  e.preventDefault();
-                  void runSearch(searchInput);
-                } else if (e.key === 'Escape') {
-                  e.stopPropagation();
+            <div className="flex flex-wrap items-center gap-1.5 px-2.5 py-1.5">
+              <Search size={13} style={{ color: 'var(--kt-text-muted)' }} />
+              <input
+                ref={searchInputRef}
+                type="text"
+                autoFocus
+                dir="auto"
+                aria-label={`Pesquisar texto (${paneRole === 'study' ? 'Estudo' : 'Consulta'})`}
+                placeholder="Buscar termo neste livro..."
+                value={searchInput}
+                onChange={(e) => setSearchInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    if (
+                      searchInput.trim() !== activeSearchQuery ||
+                      searchMatches.length === 0
+                    ) {
+                      void runSearch(searchInput);
+                    } else {
+                      navigateSearchMatch(e.shiftKey ? -1 : 1);
+                    }
+                  } else if (e.key === 'Escape') {
+                    e.stopPropagation();
+                    setShowSearchBar(false);
+                    setActiveSearchQuery('');
+                    setSearchMatches([]);
+                    setSearchScannedPagesCount(0);
+                  }
+                }}
+                className="min-w-[140px] flex-1 rounded border px-2 py-1 text-xs outline-none"
+                style={{
+                  borderColor: 'var(--kt-border)',
+                  backgroundColor: 'var(--kt-surface)',
+                  color: 'var(--kt-text)',
+                }}
+              />
+              <button
+                type="button"
+                onClick={() => void runSearch(searchInput)}
+                disabled={isSearching}
+                className="rounded border px-2 py-1 text-[11px] font-medium"
+                style={{
+                  borderColor: 'var(--kt-border)',
+                  backgroundColor: 'var(--kt-surface)',
+                }}
+              >
+                {isSearching ? 'Buscando...' : 'Buscar'}
+              </button>
+
+              {searchMatches.length > 0 && (
+                <>
+                  <span
+                    data-testid={`${paneRole}-search-counter`}
+                    className="font-mono-tabular text-[11px]"
+                    style={{ color: 'var(--kt-text-muted)' }}
+                  >
+                    {searchMatchIdx + 1}/{searchMatches.length}
+                  </span>
+                  <button
+                    type="button"
+                    aria-label="Resultado anterior (Shift+Enter)"
+                    title="Anterior (Shift+Enter)"
+                    onClick={() => navigateSearchMatch(-1)}
+                    className="flex h-6 w-6 items-center justify-center rounded border"
+                    style={{ borderColor: 'var(--kt-border)' }}
+                  >
+                    <ChevronUp size={12} />
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="Próximo resultado (Enter)"
+                    title="Próximo (Enter)"
+                    onClick={() => navigateSearchMatch(1)}
+                    className="flex h-6 w-6 items-center justify-center rounded border"
+                    style={{ borderColor: 'var(--kt-border)' }}
+                  >
+                    <ChevronDown size={12} />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowSearchResultsList((v) => !v)}
+                    aria-pressed={showSearchResultsList}
+                    title="Exibir ou recolher lista de trechos"
+                    className="flex h-6 items-center gap-1 rounded border px-1.5 text-[11px]"
+                    style={{
+                      borderColor: showSearchResultsList
+                        ? 'var(--kt-accent)'
+                        : 'var(--kt-border)',
+                    }}
+                  >
+                    <List size={11} />
+                    <span className="hidden sm:inline">Trechos</span>
+                  </button>
+                </>
+              )}
+
+              {activeSearchQuery && searchMatches.length === 0 && !isSearching && (
+                <span
+                  data-testid={`${paneRole}-search-empty`}
+                  className="text-[11px]"
+                  style={{ color: 'var(--kt-text-muted)' }}
+                >
+                  0 ocorrências
+                </span>
+              )}
+
+              {/* Progresso discreto da indexação em segundo plano */}
+              {bookIndexProgress && !bookIndexProgress.done && (
+                <span
+                  data-testid={`${paneRole}-indexing-status`}
+                  className="flex items-center gap-1 font-mono-tabular text-[10px]"
+                  style={{ color: 'var(--kt-text-muted)' }}
+                >
+                  <span>
+                    {indexerSnapshot.pauseReason
+                      ? `Pausado (${
+                          indexerSnapshot.pauseReason === 'writing'
+                            ? 'escrita'
+                            : indexerSnapshot.pauseReason === 'scrolling'
+                              ? 'rolagem'
+                              : 'manual'
+                        })`
+                      : `Índice ${bookIndexProgress.indexedPages}/${bookIndexProgress.totalPages}`}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      searchIndexer.setManualPause(
+                        indexerSnapshot.pauseReason !== 'manual',
+                      )
+                    }
+                    aria-label={
+                      indexerSnapshot.pauseReason === 'manual'
+                        ? 'Retomar indexação'
+                        : 'Pausar indexação'
+                    }
+                    title={
+                      indexerSnapshot.pauseReason === 'manual'
+                        ? 'Retomar indexação em segundo plano'
+                        : 'Pausar indexação em segundo plano'
+                    }
+                    className="flex h-5 w-5 items-center justify-center rounded border"
+                    style={{ borderColor: 'var(--kt-border)' }}
+                  >
+                    {indexerSnapshot.pauseReason === 'manual' ? (
+                      <Play size={10} />
+                    ) : (
+                      <Pause size={10} />
+                    )}
+                  </button>
+                </span>
+              )}
+
+              <button
+                type="button"
+                aria-label="Fechar busca"
+                onClick={() => {
                   setShowSearchBar(false);
                   setActiveSearchQuery('');
                   setSearchMatches([]);
-                }
-              }}
-              className="min-w-0 flex-1 rounded border px-2 py-1 text-xs outline-none"
-              style={{
-                borderColor: 'var(--kt-border)',
-                backgroundColor: 'var(--kt-surface)',
-                color: 'var(--kt-text)',
-              }}
-            />
-            <button
-              type="button"
-              onClick={() => void runSearch(searchInput)}
-              disabled={isSearching}
-              className="rounded border px-2 py-1 text-[11px] font-medium"
-              style={{
-                borderColor: 'var(--kt-border)',
-                backgroundColor: 'var(--kt-surface)',
-              }}
-            >
-              {isSearching ? 'Buscando...' : 'Buscar'}
-            </button>
-            {searchMatches.length > 0 && (
-              <>
-                <span
-                  className="font-mono-tabular text-[11px]"
-                  style={{ color: 'var(--kt-text-muted)' }}
-                >
-                  {searchMatchIdx + 1}/{searchMatches.length}
-                </span>
-                <button
-                  type="button"
-                  aria-label="Resultado anterior"
-                  onClick={() => {
-                    const nextIdx =
-                      (searchMatchIdx - 1 + searchMatches.length) %
-                      searchMatches.length;
-                    setSearchMatchIdx(nextIdx);
-                    jumpToPage(searchMatches[nextIdx].pageNumber);
-                  }}
-                  className="flex h-6 w-6 items-center justify-center rounded border"
-                  style={{ borderColor: 'var(--kt-border)' }}
-                >
-                  <ChevronUp size={12} />
-                </button>
-                <button
-                  type="button"
-                  aria-label="Próximo resultado"
-                  onClick={() => {
-                    const nextIdx = (searchMatchIdx + 1) % searchMatches.length;
-                    setSearchMatchIdx(nextIdx);
-                    jumpToPage(searchMatches[nextIdx].pageNumber);
-                  }}
-                  className="flex h-6 w-6 items-center justify-center rounded border"
-                  style={{ borderColor: 'var(--kt-border)' }}
-                >
-                  <ChevronDown size={12} />
-                </button>
-              </>
-            )}
-            {activeSearchQuery && searchMatches.length === 0 && !isSearching && (
-              <span
-                className="text-[11px]"
+                  setSearchScannedPagesCount(0);
+                }}
+                className="flex h-6 w-6 items-center justify-center rounded"
                 style={{ color: 'var(--kt-text-muted)' }}
               >
-                0 ocorrências
-              </span>
+                <X size={12} />
+              </button>
+            </div>
+
+            {activeSearchQuery && searchScannedPagesCount > 0 && !isSearching && (
+              <div
+                data-testid={`${paneRole}-scanned-notice`}
+                className="flex items-center gap-1.5 border-t px-2.5 py-1 text-[11px]"
+                style={{
+                  borderColor: 'var(--kt-border)',
+                  color: 'var(--kt-text-muted)',
+                }}
+              >
+                <AlertCircle size={12} className="shrink-0" />
+                <span>
+                  {searchScannedPagesCount}{' '}
+                  {searchScannedPagesCount === 1
+                    ? 'página escaneada sem camada de texto pesquisável'
+                    : 'páginas escaneadas sem camada de texto pesquisável'}{' '}
+                  (sem OCR).
+                </span>
+              </div>
             )}
-            <button
-              type="button"
-              aria-label="Fechar busca"
-              onClick={() => {
-                setShowSearchBar(false);
-                setActiveSearchQuery('');
-                setSearchMatches([]);
-              }}
-              className="flex h-6 w-6 items-center justify-center rounded"
-              style={{ color: 'var(--kt-text-muted)' }}
-            >
-              <X size={12} />
-            </button>
+
+            {showSearchResultsList && searchMatches.length > 0 && (
+              <div
+                data-testid={`${paneRole}-search-results`}
+                className="max-h-44 space-y-1 overflow-y-auto border-t p-1.5"
+                style={{
+                  borderColor: 'var(--kt-border)',
+                  backgroundColor: 'var(--kt-surface)',
+                }}
+              >
+                {searchMatches.map((m, idx) => {
+                  const active = idx === searchMatchIdx;
+                  return (
+                    <button
+                      key={`${m.pageNumber}-${idx}`}
+                      type="button"
+                      data-testid={`${paneRole}-search-hit-${idx}`}
+                      onClick={() => {
+                        setSearchMatchIdx(idx);
+                        jumpToPage(m.pageNumber);
+                      }}
+                      className="flex w-full items-start justify-between gap-2 rounded-md border px-2 py-1 text-left text-xs kt-transition hover:bg-black/10"
+                      style={{
+                        borderColor: active
+                          ? 'var(--kt-accent)'
+                          : 'transparent',
+                        backgroundColor: active
+                          ? 'color-mix(in srgb, var(--kt-accent) 12%, var(--kt-surface-elevated))'
+                          : 'transparent',
+                      }}
+                    >
+                      <span
+                        dir={m.isRtl ? 'rtl' : 'auto'}
+                        className="min-w-0 flex-1 leading-snug"
+                      >
+                        <span style={{ color: 'var(--kt-text-muted)' }}>
+                          {m.before}
+                        </span>
+                        <mark
+                          className="rounded px-0.5 font-semibold"
+                          style={{
+                            backgroundColor:
+                              'color-mix(in srgb, var(--kt-accent) 32%, transparent)',
+                            color: 'var(--kt-text)',
+                          }}
+                        >
+                          {m.match}
+                        </mark>
+                        <span style={{ color: 'var(--kt-text-muted)' }}>
+                          {m.after}
+                        </span>
+                      </span>
+                      <span
+                        className="shrink-0 font-mono-tabular text-[10px]"
+                        style={{ color: 'var(--kt-text-muted)' }}
+                      >
+                        {formatCompactPageBadge(
+                          m.pageNumber,
+                          totalPages,
+                          book.pageNumberRules,
+                        )}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
           </div>
         )}
 
@@ -2973,15 +3468,33 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
           </div>
         )}
 
-        {/* Área de rolagem do PDF + margens deste painel */}
-        <div
-          ref={scrollContainerRef}
-          data-testid={`pane-scroll-${paneRole}`}
-          data-pane-scroll={paneRole}
-          onScroll={handleScroll}
-          className="relative z-10 isolate flex-1 overflow-auto p-5"
-          style={{ backgroundColor: 'var(--kt-bg)', touchAction: 'pan-x pan-y' }}
-        >
+        {/* Corpo do painel: Sumário recolhível + Área de rolagem do PDF */}
+        <div className="relative flex min-h-0 flex-1 overflow-hidden">
+          <BookOutlineDrawer
+            isOpen={showOutlineDrawer}
+            pdfOutline={pdfOutline}
+            isLoadingOutline={isLoadingOutline}
+            outlineRenames={book.outlineRenames}
+            manualOutlineItems={book.manualOutlineItems}
+            pageNumberRules={book.pageNumberRules}
+            currentPage={readingState.currentPage}
+            totalPages={totalPages}
+            onJumpToPage={jumpToPage}
+            onRenameOutlineNode={handleRenameOutlineNode}
+            onResetPdfOutlineRename={handleResetPdfOutlineRename}
+            onAddManualOutlineItem={handleAddManualOutlineItem}
+            onDeleteManualOutlineItem={handleDeleteManualOutlineItem}
+            onClose={() => setShowOutlineDrawer(false)}
+          />
+
+          <div
+            ref={scrollContainerRef}
+            data-testid={`pane-scroll-${paneRole}`}
+            data-pane-scroll={paneRole}
+            onScroll={handleScroll}
+            className="relative z-10 isolate flex-1 overflow-auto p-5"
+            style={{ backgroundColor: 'var(--kt-bg)', touchAction: 'pan-x pan-y' }}
+          >
           {loadStatus === 'loading' && (
             <div
               className="flex h-full items-center justify-center text-sm"
@@ -3037,19 +3550,68 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
             pdfDoc &&
             (() => {
               const renderWindowRadius = isSplitMode ? 1 : 2;
-              const mountedPageSet = new Set<number>(
-                readingState.viewMode === 'single'
-                  ? [readingState.currentPage]
-                  : allPageNumbers.filter(
-                      (p) =>
-                        Math.abs(p - readingState.currentPage) <=
-                        renderWindowRadius,
-                    ),
-              );
+              const mountedPageSet = new Set<number>();
+              if (readingState.viewMode === 'single') {
+                mountedPageSet.add(readingState.currentPage);
+              } else {
+                const startWin = Math.max(
+                  1,
+                  readingState.currentPage - renderWindowRadius,
+                );
+                const endWin = Math.min(
+                  totalPages,
+                  readingState.currentPage + renderWindowRadius,
+                );
+                for (let p = startWin; p <= endWin; p++) {
+                  mountedPageSet.add(p);
+                }
+                if (selectedSelection.ids.length > 0) {
+                  mountedPageSet.add(selectedSelection.pageNumber);
+                }
+                if (selectedBlock) {
+                  mountedPageSet.add(selectedBlock.pageNumber);
+                }
+                if (selectedAnchor) {
+                  mountedPageSet.add(selectedAnchor.pageNumber);
+                }
+                if (highlightedOriginRect) {
+                  mountedPageSet.add(highlightedOriginRect.pageNumber);
+                }
+                if (
+                  effectiveTargetHighlight &&
+                  effectiveTargetHighlight.bookHash === book.contentHash
+                ) {
+                  mountedPageSet.add(effectiveTargetHighlight.pageNumber);
+                }
+              }
               const layoutVersionKey = `${effectiveScale}-${readingState.viewMode}-${readingState.rotation}-${leftMarginRatio}-${rightMarginRatio}-${readingState.currentPage}-${annotationMode}-${referenceAnnotationsVisible}-${Object.keys(pageAnnotations).length}`;
 
               const renderBand = (pageNum: number, shouldRender: boolean) => {
                 const dims = getPageDisplayDimensions(pageNum);
+                const leftW = annotationMode
+                  ? Math.round(dims.width * leftMarginRatio)
+                  : 0;
+                const rightW = annotationMode
+                  ? Math.round(dims.width * rightMarginRatio)
+                  : 0;
+                if (!shouldRender) {
+                  return (
+                    <div
+                      key={pageNum}
+                      data-page-number={pageNum}
+                      data-band-page={pageNum}
+                      data-placeholder-page={pageNum}
+                      className="mx-auto shrink-0 rounded-sm border"
+                      style={{
+                        width: `${Math.max(1, Math.floor(leftW + dims.width + rightW))}px`,
+                        height: `${Math.max(1, Math.floor(dims.height))}px`,
+                        borderColor: 'var(--kt-border)',
+                        backgroundColor: 'var(--kt-surface-elevated)',
+                        opacity: 0.45,
+                      }}
+                    />
+                  );
+                }
                 const rec =
                   pageAnnotations[pageNum] ??
                   createEmptyPageAnnotation(book.contentHash, pageNum);
@@ -3075,7 +3637,7 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
                     readOnly={isReadOnly}
                     referenceAnnotationsVisible={referenceAnnotationsVisible}
                     revealedItemIds={revealedItemIds}
-                    searchQuery={isReadOnly ? activeSearchQuery : ''}
+                    searchQuery={activeSearchQuery}
                     isClipToStudyActive={isReadOnly && isClipToStudyActive}
                     linkPickTargetMode={
                       !linkPickTargetBookHash ||
@@ -3204,6 +3766,7 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
                 </div>
               );
             })()}
+          </div>
         </div>
 
         {!isReadOnly && (

@@ -1,7 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, Check, Copy, WifiOff, X } from 'lucide-react';
+import { BackupRestoreModal } from './components/BackupRestoreModal';
 import { BookSettingsModal } from './components/BookSettingsModal';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { ExportPdfModal } from './components/ExportPdfModal';
 import { LibraryHome } from './components/LibraryHome';
 import { PenTestModal } from './components/PenTestModal';
 import { ReaderView } from './components/ReaderView';
@@ -30,6 +32,7 @@ import {
 import { applyThemeTokensToRoot } from './core/themes';
 import { useOnlineStatus } from './hooks/useOnlineStatus';
 import { usePWAInstall } from './hooks/usePWAInstall';
+import { searchIndexer } from './pdf/searchIndexer';
 import {
   deleteCollection,
   loadAllBooks,
@@ -37,6 +40,7 @@ import {
   loadSettings,
   loadWorkspaceSession,
   removeBookFromLibrary,
+  renameCollection,
   saveBook,
   saveCollection,
   saveSettings,
@@ -74,7 +78,11 @@ export default function App() {
 
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [isPenTestOpen, setIsPenTestOpen] = useState(false);
+  const [backupModalTab, setBackupModalTab] = useState<
+    'backup' | 'restore' | null
+  >(null);
   const [editingBook, setEditingBook] = useState<BookRecord | null>(null);
+  const [exportingBook, setExportingBook] = useState<BookRecord | null>(null);
   const [effectiveTheme, setEffectiveTheme] = useState<AppTheme>('escuro');
   const [isImporting, setIsImporting] = useState(false);
   const [importError, setImportError] = useState<string | null>(null);
@@ -323,18 +331,21 @@ export default function App() {
     };
   }, [processImports]);
 
-  const handleOpenBook = useCallback((book: BookRecord) => {
-    const updated: BookRecord = {
-      ...book,
-      lastReadAt: Date.now(),
-      openCount: book.openCount + 1,
-    };
-    setBooks((prev) =>
-      prev.map((b) => (b.contentHash === book.contentHash ? updated : b)),
-    );
-    void saveBook(updated);
-    setSession((prev) => openBookInStudy(prev, updated));
-  }, []);
+  const handleOpenBook = useCallback(
+    (book: BookRecord, initialPage?: number) => {
+      const updated: BookRecord = {
+        ...book,
+        lastReadAt: Date.now(),
+        openCount: book.openCount + 1,
+      };
+      setBooks((prev) =>
+        prev.map((b) => (b.contentHash === book.contentHash ? updated : b)),
+      );
+      void saveBook(updated);
+      setSession((prev) => openBookInStudy(prev, updated, initialPage));
+    },
+    [],
+  );
 
   const handleSelectTab = useCallback((tabId: string) => {
     setSession((prev) => selectReaderTab(prev, tabId));
@@ -505,6 +516,27 @@ export default function App() {
     return col;
   }, []);
 
+  const handleRenameCollection = useCallback(
+    async (collectionId: string, newName: string) => {
+      const updated = await renameCollection(collectionId, newName);
+      if (!updated) return;
+      setCollections((prev) =>
+        prev
+          .map((c) => (c.id === collectionId ? updated : c))
+          .sort((a, b) => a.name.localeCompare(b.name, 'pt-BR')),
+      );
+      if (settings.homeSections.some((s) => s.collectionId === collectionId)) {
+        handleUpdateSettings({
+          ...settings,
+          homeSections: settings.homeSections.map((s) =>
+            s.collectionId === collectionId ? { ...s, title: updated.name } : s,
+          ),
+        });
+      }
+    },
+    [settings, handleUpdateSettings],
+  );
+
   const handleDeleteCollection = useCallback(
     async (collectionId: string) => {
       await deleteCollection(collectionId);
@@ -581,6 +613,26 @@ export default function App() {
     }
   }, [recoveryNotice]);
 
+  const handleReloadAfterRestore = useCallback(async () => {
+    const [reloadedBooks, reloadedCols, reloadedSettings] = await Promise.all([
+      loadAllBooks(),
+      loadCollections(),
+      loadSettings(),
+    ]);
+    setBooks(reloadedBooks);
+    setCollections(reloadedCols);
+    setSettings(reloadedSettings);
+    setSession((prev) => normalizeWorkspaceSession(prev, reloadedBooks));
+    await searchIndexer.refreshBookStats(reloadedBooks);
+    searchIndexer.enqueueBooks(reloadedBooks, null);
+  }, []);
+
+  const booksByHash = useMemo(() => {
+    const map: Record<string, BookRecord> = {};
+    for (const b of books) map[b.contentHash] = b;
+    return map;
+  }, [books]);
+
   const studyTab = useMemo(
     () => session.tabs.find((t) => t.id === session.studyTabId) ?? null,
     [session.tabs, session.studyTabId],
@@ -592,6 +644,24 @@ export default function App() {
         : null,
     [books, studyTab],
   );
+
+  const bookHashesKey = useMemo(
+    () => books.map((b) => b.contentHash).join(','),
+    [books],
+  );
+
+  useEffect(() => {
+    if (!isLoaded || books.length === 0) return;
+    let cancelled = false;
+    void searchIndexer.refreshBookStats(books).then(() => {
+      if (!cancelled) {
+        searchIndexer.enqueueBooks(books, studyBook?.contentHash ?? null);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [isLoaded, bookHashesKey, studyBook?.contentHash]);
 
   const showReader = session.view === 'reader' && Boolean(studyBook && studyTab);
 
@@ -639,6 +709,7 @@ export default function App() {
             onBackToLibrary={handleBackToLibrary}
             onUpdateTabReadingState={handleUpdateTabReadingState}
             onUpdateSettings={handleUpdateSettings}
+            onUpdateBook={handleSaveBook}
             onOpenSettings={() => setIsSettingsOpen(true)}
             onOpenPenTest={() => setIsPenTestOpen(true)}
             onReimportRequest={handleOpenNativePicker}
@@ -660,9 +731,12 @@ export default function App() {
           onTogglePin={handleTogglePin}
           onManageBook={setEditingBook}
           onOpenSettings={() => setIsSettingsOpen(true)}
+          onOpenBackupModal={(tab) => setBackupModalTab(tab)}
           onUpdateSettings={handleUpdateSettings}
           onCreateCollection={handleCreateCollection}
+          onRenameCollection={handleRenameCollection}
           onDeleteCollection={handleDeleteCollection}
+          onSaveBook={handleSaveBook}
         />
       )}
 
@@ -749,12 +823,31 @@ export default function App() {
         isOpen={isSettingsOpen}
         onClose={() => setIsSettingsOpen(false)}
         settings={settings}
+        books={books}
         session={session}
         onUpdateSettings={handleUpdateSettings}
         onOpenPenTest={() => {
           setIsSettingsOpen(false);
           setIsPenTestOpen(true);
         }}
+        onOpenBackupModal={(tab) => setBackupModalTab(tab)}
+      />
+
+      <BackupRestoreModal
+        isOpen={backupModalTab !== null}
+        initialTab={backupModalTab ?? 'backup'}
+        books={books}
+        collections={collections}
+        settings={settings}
+        onClose={() => setBackupModalTab(null)}
+        onBackupCompleted={(ts) => {
+          handleUpdateSettings({
+            ...settings,
+            lastBackupAt: ts,
+            backupReminderDismissedAt: null,
+          });
+        }}
+        onRestoreApplied={handleReloadAfterRestore}
       />
 
       <PenTestModal
@@ -771,6 +864,23 @@ export default function App() {
           onSaveBook={handleSaveBook}
           onCreateCollection={handleCreateCollection}
           onRemoveBook={handleRemoveBook}
+          onExportBook={(b) => setExportingBook(b)}
+        />
+      )}
+
+      {exportingBook && (
+        <ExportPdfModal
+          isOpen={Boolean(exportingBook)}
+          book={exportingBook}
+          booksByHash={booksByHash}
+          currentPage={exportingBook.readingState.currentPage}
+          appearance={
+            exportingBook.readingState.pageAppearanceOverride ??
+            settings.pageAppearance
+          }
+          effectiveTheme={effectiveTheme}
+          settings={settings}
+          onClose={() => setExportingBook(null)}
         />
       )}
     </>

@@ -1,12 +1,25 @@
 import React, { useRef, useState } from 'react';
-import { Check, FolderPlus, ImagePlus, Trash2, X } from 'lucide-react';
+import {
+  Check,
+  FileOutput,
+  FolderPlus,
+  Hash,
+  ImagePlus,
+  Trash2,
+  X,
+} from 'lucide-react';
 import {
   destroyPdfDocument,
   openPdfDocument,
   renderThumbnailDataUrl,
 } from '../pdf/pdfEngine';
 import { loadPdfBuffer } from '../storage/db';
-import type { BookRecord, CollectionRecord } from '../types/ktava';
+import type {
+  BookRecord,
+  CollectionRecord,
+  PageNumberOffsetRule,
+} from '../types/ktava';
+import { PageNumberRulesModal } from './PageNumberRulesModal';
 
 interface BookSettingsModalProps {
   book: BookRecord | null;
@@ -15,6 +28,7 @@ interface BookSettingsModalProps {
   onSaveBook: (updated: BookRecord) => Promise<void>;
   onCreateCollection: (name: string) => Promise<CollectionRecord>;
   onRemoveBook: (contentHash: string) => Promise<void>;
+  onExportBook?: (book: BookRecord) => void;
 }
 
 export const BookSettingsModal: React.FC<BookSettingsModalProps> = ({
@@ -24,8 +38,10 @@ export const BookSettingsModal: React.FC<BookSettingsModalProps> = ({
   onSaveBook,
   onCreateCollection,
   onRemoveBook,
+  onExportBook,
 }) => {
   const [title, setTitle] = useState(book?.title ?? '');
+  const [author, setAuthor] = useState(book?.author ?? '');
   const [selectedCollections, setSelectedCollections] = useState<string[]>(
     book?.collectionIds ?? [],
   );
@@ -37,6 +53,10 @@ export const BookSettingsModal: React.FC<BookSettingsModalProps> = ({
   const [isRenderingCover, setIsRenderingCover] = useState(false);
   const [coverError, setCoverError] = useState<string | null>(null);
   const [confirmRemove, setConfirmRemove] = useState(false);
+  const [pageNumberRules, setPageNumberRules] = useState<PageNumberOffsetRule[]>(
+    book?.pageNumberRules ?? [],
+  );
+  const [showPageRulesModal, setShowPageRulesModal] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   if (!book) return null;
@@ -101,16 +121,18 @@ export const BookSettingsModal: React.FC<BookSettingsModalProps> = ({
     await onSaveBook({
       ...book,
       title: title.trim() || book.title,
+      author: author.trim() || undefined,
       collectionIds: selectedCollections,
       coverDataUrl,
       coverPage,
+      pageNumberRules,
     });
     onClose();
   };
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4"
+      className="kt-backdrop fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4"
       role="dialog"
       aria-modal="true"
       aria-labelledby="book-settings-title"
@@ -120,7 +142,7 @@ export const BookSettingsModal: React.FC<BookSettingsModalProps> = ({
     >
       <form
         onSubmit={handleSave}
-        className="flex max-h-[88vh] w-full max-w-xl flex-col overflow-hidden rounded-xl border"
+        className="kt-modal-panel flex max-h-[88vh] w-full max-w-xl flex-col overflow-hidden rounded-xl border shadow-2xl"
         style={{
           backgroundColor: 'var(--kt-surface)',
           borderColor: 'var(--kt-border)',
@@ -138,7 +160,7 @@ export const BookSettingsModal: React.FC<BookSettingsModalProps> = ({
             type="button"
             onClick={onClose}
             aria-label="Fechar detalhes do livro"
-            className="flex h-8 w-8 items-center justify-center rounded-lg border"
+            className="kt-btn flex h-8 w-8 items-center justify-center rounded-lg border"
             style={{
               borderColor: 'var(--kt-border)',
               backgroundColor: 'var(--kt-surface-elevated)',
@@ -149,22 +171,42 @@ export const BookSettingsModal: React.FC<BookSettingsModalProps> = ({
         </div>
 
         <div className="flex-1 space-y-5 overflow-y-auto p-5">
-          <label className="block space-y-1.5">
-            <span className="text-xs font-medium" style={{ color: 'var(--kt-text-muted)' }}>
-              Título exibido
-            </span>
-            <input
-              type="text"
-              value={title}
-              onChange={(e) => setTitle(e.target.value)}
-              className="w-full rounded-lg border px-3 py-2 text-sm"
-              style={{
-                backgroundColor: 'var(--kt-surface-elevated)',
-                borderColor: 'var(--kt-border)',
-                color: 'var(--kt-text)',
-              }}
-            />
-          </label>
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <label className="block space-y-1.5">
+              <span className="text-xs font-medium" style={{ color: 'var(--kt-text-muted)' }}>
+                Título exibido
+              </span>
+              <input
+                type="text"
+                value={title}
+                onChange={(e) => setTitle(e.target.value)}
+                className="w-full rounded-lg border px-3 py-2 text-sm"
+                style={{
+                  backgroundColor: 'var(--kt-surface-elevated)',
+                  borderColor: 'var(--kt-border)',
+                  color: 'var(--kt-text)',
+                }}
+              />
+            </label>
+
+            <label className="block space-y-1.5">
+              <span className="text-xs font-medium" style={{ color: 'var(--kt-text-muted)' }}>
+                Autor (opcional)
+              </span>
+              <input
+                type="text"
+                value={author}
+                onChange={(e) => setAuthor(e.target.value)}
+                placeholder="Ex.: Machado de Assis"
+                className="w-full rounded-lg border px-3 py-2 text-sm"
+                style={{
+                  backgroundColor: 'var(--kt-surface-elevated)',
+                  borderColor: 'var(--kt-border)',
+                  color: 'var(--kt-text)',
+                }}
+              />
+            </label>
+          </div>
 
           <div
             className="space-y-3 border-t pt-4"
@@ -213,7 +255,7 @@ export const BookSettingsModal: React.FC<BookSettingsModalProps> = ({
                     type="button"
                     disabled={isRenderingCover}
                     onClick={handleRenderPageCover}
-                    className="rounded-lg border px-3 py-1.5 text-xs font-medium kt-transition"
+                    className="kt-btn rounded-lg border px-3 py-1.5 text-xs font-medium"
                     style={{
                       borderColor: 'var(--kt-border)',
                       backgroundColor: 'var(--kt-surface-elevated)',
@@ -234,7 +276,7 @@ export const BookSettingsModal: React.FC<BookSettingsModalProps> = ({
                   <button
                     type="button"
                     onClick={() => fileInputRef.current?.click()}
-                    className="flex items-center gap-2 rounded-lg border px-3 py-1.5 text-xs font-medium kt-transition"
+                    className="kt-btn flex items-center gap-2 rounded-lg border px-3 py-1.5 text-xs font-medium"
                     style={{
                       borderColor: 'var(--kt-border)',
                       backgroundColor: 'var(--kt-surface-elevated)',
@@ -270,7 +312,8 @@ export const BookSettingsModal: React.FC<BookSettingsModalProps> = ({
                       type="button"
                       onClick={() => toggleCollection(col.id)}
                       aria-pressed={active}
-                      className="flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium kt-transition"
+                      data-surface-tint="true"
+                      className="kt-option flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium"
                       style={{
                         borderColor: active ? 'var(--kt-accent)' : 'var(--kt-border)',
                         backgroundColor: active
@@ -301,7 +344,7 @@ export const BookSettingsModal: React.FC<BookSettingsModalProps> = ({
               <button
                 type="button"
                 onClick={handleAddCollection}
-                className="flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium"
+                className="kt-btn flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium"
                 style={{
                   borderColor: 'var(--kt-border)',
                   backgroundColor: 'var(--kt-surface-elevated)',
@@ -312,6 +355,78 @@ export const BookSettingsModal: React.FC<BookSettingsModalProps> = ({
               </button>
             </div>
           </div>
+
+          <div
+            className="flex flex-wrap items-center justify-between gap-2 border-t pt-4"
+            style={{ borderColor: 'var(--kt-border)' }}
+          >
+            <div>
+              <span
+                className="block text-xs font-medium"
+                style={{ color: 'var(--kt-text-muted)' }}
+              >
+                Numeração impressa
+              </span>
+              <span
+                className="text-xs"
+                style={{ color: 'var(--kt-text-muted)' }}
+              >
+                {pageNumberRules.length === 0
+                  ? 'Usando somente a numeração padrão do PDF.'
+                  : `${pageNumberRules.length} ${pageNumberRules.length === 1 ? 'intervalo configurado' : 'intervalos configurados'}.`}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowPageRulesModal(true)}
+              className="kt-btn flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium"
+              style={{
+                borderColor: 'var(--kt-border)',
+                backgroundColor: 'var(--kt-surface-elevated)',
+              }}
+            >
+              <Hash size={13} strokeWidth={1.75} />
+              <span>Configurar intervalos...</span>
+            </button>
+          </div>
+
+          {onExportBook && (
+            <div
+              className="flex flex-wrap items-center justify-between gap-2 border-t pt-4"
+              style={{ borderColor: 'var(--kt-border)' }}
+            >
+              <div>
+                <span
+                  className="block text-xs font-medium"
+                  style={{ color: 'var(--kt-text-muted)' }}
+                >
+                  Exportação de PDF
+                </span>
+                <span
+                  className="text-xs"
+                  style={{ color: 'var(--kt-text-muted)' }}
+                >
+                  Gera um novo PDF com anotações, recortes e ligações sem alterar o original.
+                </span>
+              </div>
+              <button
+                type="button"
+                data-testid="book-settings-export-pdf-btn"
+                onClick={() => {
+                  onClose();
+                  onExportBook(book);
+                }}
+                className="kt-btn flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium"
+                style={{
+                  borderColor: 'var(--kt-border)',
+                  backgroundColor: 'var(--kt-surface-elevated)',
+                }}
+              >
+                <FileOutput size={13} strokeWidth={1.75} />
+                <span>Exportar PDF anotado...</span>
+              </button>
+            </div>
+          )}
 
           <div
             className="border-t pt-4"
@@ -369,14 +484,14 @@ export const BookSettingsModal: React.FC<BookSettingsModalProps> = ({
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg border px-4 py-2 text-xs font-medium"
+            className="kt-btn rounded-lg border px-4 py-2 text-xs font-medium"
             style={{ borderColor: 'var(--kt-border)' }}
           >
             Cancelar
           </button>
           <button
             type="submit"
-            className="rounded-lg px-4 py-2 text-xs font-semibold"
+            className="kt-btn-primary rounded-lg px-4 py-2 text-xs font-semibold"
             style={{
               backgroundColor: 'var(--kt-accent)',
               color: 'var(--kt-accent-contrast)',
@@ -386,6 +501,18 @@ export const BookSettingsModal: React.FC<BookSettingsModalProps> = ({
           </button>
         </div>
       </form>
+
+      {showPageRulesModal && (
+        <PageNumberRulesModal
+          isOpen={showPageRulesModal}
+          bookTitle={title.trim() || book.title}
+          totalPages={book.pageCount}
+          currentPdfPage={book.readingState.currentPage}
+          rules={pageNumberRules}
+          onSaveRules={setPageNumberRules}
+          onClose={() => setShowPageRulesModal(false)}
+        />
+      )}
     </div>
   );
 };

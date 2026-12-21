@@ -6,12 +6,20 @@ import type {
   LinkRecord,
   PageAnnotationRecord,
   PdfStorageMode,
+  SearchIndexPageRecord,
   WorkspaceSessionState,
 } from '../types/ktava';
+import type { RestoreExecutionPlan } from '../core/backup';
 import {
   createDefaultAppSettings,
   createDefaultPenAndMarginSettings,
 } from '../core/homeSections';
+import {
+  aggregateBookStorageBreakdowns,
+  estimateJsonBytes,
+  type StorageOverviewReport,
+} from '../core/storageStats';
+import { extractSearchExcerpt } from '../core/textNormalization';
 
 const DB_NAME = 'ktava-db';
 const DB_VERSION = 2;
@@ -271,14 +279,19 @@ export async function saveBook(book: BookRecord): Promise<void> {
 export async function removeBookFromLibrary(contentHash: string): Promise<void> {
   const db = await openDb();
   const tx = db.transaction(
-    ['books', 'fileHandles', 'pdfBlobs', 'pageAnnotations'],
+    ['books', 'fileHandles', 'pdfBlobs', 'pageAnnotations', 'searchIndex'],
     'readwrite',
   );
   tx.objectStore('books').delete(contentHash);
   tx.objectStore('fileHandles').delete(contentHash);
   tx.objectStore('pdfBlobs').delete(contentHash);
-  // Remove anotações associadas ao livro removido apenas se desejar limpeza,
-  // ou mantém caso reimporte pelo mesmo hash? Por segurança, mantém anotações e links se reimportado pelo mesmo hash!
+  // Remove entradas do índice de busca deste livro para não poluir a busca global
+  const searchIdx = tx.objectStore('searchIndex').index('byBook');
+  const keys = await idbReq<IDBValidKey[]>(searchIdx.getAllKeys(contentHash));
+  for (const key of keys ?? []) {
+    tx.objectStore('searchIndex').delete(key);
+  }
+  // Mantém pageAnnotations e links caso o mesmo PDF (mesmo hash) seja reimportado no futuro.
   await txDone(tx);
   await deletePdfFromOpfs(contentHash);
 }
@@ -299,6 +312,25 @@ export async function saveCollection(collection: CollectionRecord): Promise<void
   await txDone(tx);
 }
 
+export async function renameCollection(
+  collectionId: string,
+  newName: string,
+): Promise<CollectionRecord | null> {
+  const trimmed = newName.trim();
+  if (!trimmed) return null;
+  const db = await openDb();
+  const tx = db.transaction('collections', 'readwrite');
+  const store = tx.objectStore('collections');
+  const existing = await idbReq<CollectionRecord | undefined>(
+    store.get(collectionId),
+  );
+  if (!existing) return null;
+  const updated: CollectionRecord = { ...existing, name: trimmed };
+  store.put(updated);
+  await txDone(tx);
+  return updated;
+}
+
 export async function deleteCollection(collectionId: string): Promise<void> {
   const db = await openDb();
   const tx = db.transaction(['collections', 'books'], 'readwrite');
@@ -313,6 +345,113 @@ export async function deleteCollection(collectionId: string): Promise<void> {
     }
   }
   await txDone(tx);
+}
+
+// ============================================================================
+// Índice de busca textual por livro/página (Etapa 5)
+// ============================================================================
+
+export async function loadBookSearchIndex(
+  contentHash: string,
+): Promise<SearchIndexPageRecord[]> {
+  const db = await openDb();
+  const tx = db.transaction('searchIndex', 'readonly');
+  const list = await idbReq<SearchIndexPageRecord[]>(
+    tx.objectStore('searchIndex').index('byBook').getAll(contentHash),
+  );
+  return (list ?? []).sort((a, b) => a.pageNumber - b.pageNumber);
+}
+
+export async function loadBookIndexedPageNumbers(
+  contentHash: string,
+): Promise<Set<number>> {
+  const db = await openDb();
+  const tx = db.transaction('searchIndex', 'readonly');
+  const keys = await idbReq<Array<[string, number]>>(
+    tx
+      .objectStore('searchIndex')
+      .index('byBook')
+      .getAllKeys(contentHash) as unknown as IDBRequest<Array<[string, number]>>,
+  );
+  const set = new Set<number>();
+  for (const k of keys ?? []) {
+    if (Array.isArray(k) && typeof k[1] === 'number') {
+      set.add(k[1]);
+    }
+  }
+  return set;
+}
+
+export async function saveSearchIndexPages(
+  records: SearchIndexPageRecord[],
+): Promise<void> {
+  if (records.length === 0) return;
+  const db = await openDb();
+  const tx = db.transaction('searchIndex', 'readwrite');
+  const store = tx.objectStore('searchIndex');
+  for (const rec of records) {
+    store.put(rec);
+  }
+  await txDone(tx);
+}
+
+export interface LibraryTextSearchHit {
+  contentHash: string;
+  pageNumber: number;
+  snippet: string;
+  before: string;
+  match: string;
+  after: string;
+  isRtl: boolean;
+}
+
+export async function searchLibraryIndex(
+  query: string,
+  allowedBookHashes?: Set<string>,
+  maxResults = 160,
+): Promise<{ hits: LibraryTextSearchHit[]; indexedBooksCount: number }> {
+  const db = await openDb();
+  const tx = db.transaction('searchIndex', 'readonly');
+  const store = tx.objectStore('searchIndex');
+  const hits: LibraryTextSearchHit[] = [];
+  const seenBooks = new Set<string>();
+
+  await new Promise<void>((resolve, reject) => {
+    const req = store.openCursor();
+    req.onsuccess = () => {
+      const cursor = req.result;
+      if (!cursor) {
+        resolve();
+        return;
+      }
+      const rec = cursor.value as SearchIndexPageRecord;
+      if (!allowedBookHashes || allowedBookHashes.has(rec.contentHash)) {
+        seenBooks.add(rec.contentHash);
+        if (hits.length < maxResults && rec.rawText.trim().length > 0) {
+          const excerpt = extractSearchExcerpt(
+            rec.rawText,
+            query,
+            rec.normalizedText,
+          );
+          if (excerpt) {
+            hits.push({
+              contentHash: rec.contentHash,
+              pageNumber: rec.pageNumber,
+              snippet: excerpt.snippet,
+              before: excerpt.before,
+              match: excerpt.match,
+              after: excerpt.after,
+              isRtl: excerpt.isRtl,
+            });
+          }
+        }
+      }
+      cursor.continue();
+    };
+    req.onerror = () => reject(req.error);
+  });
+
+  return { hits, indexedBooksCount: seenBooks.size };
 }
 
 // ============================================================================
@@ -614,4 +753,398 @@ export async function loadPdfBuffer(book: BookRecord): Promise<PdfLoadResult> {
     error:
       'Não foi possível localizar o arquivo PDF. Se ele foi movido no disco, reimporte o mesmo arquivo para reconectar.',
   };
+}
+
+// ============================================================================
+// Etapa 6: Backup, Restauração, Relatório de Armazenamento e Limpeza de Cache
+// ============================================================================
+
+export async function loadAllPageAnnotations(): Promise<PageAnnotationRecord[]> {
+  const db = await openDb();
+  const tx = db.transaction('pageAnnotations', 'readonly');
+  const all = await idbReq<PageAnnotationRecord[]>(
+    tx.objectStore('pageAnnotations').getAll(),
+  );
+  return all ?? [];
+}
+
+export async function loadAllPageAnnotationsForBook(
+  contentHash: string,
+): Promise<Record<number, PageAnnotationRecord>> {
+  const db = await openDb();
+  const tx = db.transaction('pageAnnotations', 'readonly');
+  const list = await idbReq<PageAnnotationRecord[]>(
+    tx.objectStore('pageAnnotations').index('byBook').getAll(contentHash),
+  );
+  const map: Record<number, PageAnnotationRecord> = {};
+  for (const rec of list ?? []) {
+    map[rec.pageNumber] = rec;
+  }
+  return map;
+}
+
+export async function loadAllLinks(): Promise<LinkRecord[]> {
+  const db = await openDb();
+  const tx = db.transaction('links', 'readonly');
+  const all = await idbReq<LinkRecord[]>(tx.objectStore('links').getAll());
+  return all ?? [];
+}
+
+export async function loadAllAssets(): Promise<AssetRecord[]> {
+  const db = await openDb();
+  const tx = db.transaction('assets', 'readonly');
+  const all = await idbReq<AssetRecord[]>(tx.objectStore('assets').getAll());
+  return all ?? [];
+}
+
+/**
+ * Lê o PDF para backup sem disparar prompts interativos de permissão.
+ */
+export async function readPdfBufferForBackup(
+  book: BookRecord,
+): Promise<ArrayBuffer | null> {
+  if (book.storageMode === 'fs-handle') {
+    try {
+      const db = await openDb();
+      const tx = db.transaction('fileHandles', 'readonly');
+      const record = await idbReq<
+        { contentHash: string; handle: FileSystemFileHandle } | undefined
+      >(tx.objectStore('fileHandles').get(book.contentHash));
+      if (record?.handle) {
+        const permApi = record.handle as FileSystemFileHandle & {
+          queryPermission?: (desc: { mode: 'read' }) => Promise<PermissionState>;
+        };
+        const perm =
+          typeof permApi.queryPermission === 'function'
+            ? await permApi.queryPermission({ mode: 'read' })
+            : 'granted';
+        if (perm === 'granted') {
+          const file = await record.handle.getFile();
+          return await file.arrayBuffer();
+        }
+      }
+    } catch {
+      // Fallback para OPFS/IDB abaixo
+    }
+  }
+
+  const opfsBuffer = await readPdfFromOpfs(book.contentHash);
+  if (opfsBuffer) return opfsBuffer;
+
+  try {
+    const db = await openDb();
+    const tx = db.transaction('pdfBlobs', 'readonly');
+    const blobRecord = await idbReq<
+      { contentHash: string; blob: Blob } | undefined
+    >(tx.objectStore('pdfBlobs').get(book.contentHash));
+    if (blobRecord?.blob) {
+      return await blobRecord.blob.arrayBuffer();
+    }
+  } catch {
+    // Sem cópia local
+  }
+  return null;
+}
+
+export async function getExistingPdfHashes(): Promise<Set<string>> {
+  const hashes = new Set<string>();
+  try {
+    const dir = await getOpfsDir();
+    if (dir) {
+      const iterableDir = dir as unknown as {
+        keys?: () => AsyncIterable<string>;
+      };
+      if (typeof iterableDir.keys === 'function') {
+        for await (const name of iterableDir.keys()) {
+          if (name.endsWith('.pdf')) {
+            hashes.add(name.slice(0, -4));
+          }
+        }
+      }
+    }
+  } catch {
+    // Ignora falha ao listar OPFS
+  }
+
+  try {
+    const db = await openDb();
+    const tx = db.transaction('pdfBlobs', 'readonly');
+    const keys = await idbReq<IDBValidKey[]>(tx.objectStore('pdfBlobs').getAllKeys());
+    for (const k of keys ?? []) {
+      if (typeof k === 'string') hashes.add(k);
+    }
+  } catch {
+    // Ignora
+  }
+
+  return hashes;
+}
+
+export async function computeStorageOverviewReport(
+  books: BookRecord[],
+): Promise<StorageOverviewReport> {
+  const db = await openDb();
+
+  // 1. Medir tamanho real de armazenamento de PDFs locais (OPFS + IDB)
+  const pdfBytesByBook: Record<string, number> = {};
+  try {
+    const dir = await getOpfsDir();
+    if (dir) {
+      for (const book of books) {
+        try {
+          const fh = await dir.getFileHandle(`${book.contentHash}.pdf`);
+          const file = await fh.getFile();
+          pdfBytesByBook[book.contentHash] = file.size;
+        } catch {
+          // Não está no OPFS
+        }
+      }
+    }
+  } catch {
+    // OPFS indisponível
+  }
+
+  const pdfBlobTx = db.transaction('pdfBlobs', 'readonly');
+  const blobRecords = await idbReq<Array<{ contentHash: string; blob: Blob }>>(
+    pdfBlobTx.objectStore('pdfBlobs').getAll(),
+  );
+  for (const rec of blobRecords ?? []) {
+    if (!pdfBytesByBook[rec.contentHash]) {
+      pdfBytesByBook[rec.contentHash] = rec.blob?.size ?? 0;
+    }
+  }
+  for (const book of books) {
+    if (pdfBytesByBook[book.contentHash] === undefined) {
+      // Para fs-handle sem cópia no navegador, exibe 0 de cota de origem (ou tamanho se armazenado internamente)
+      pdfBytesByBook[book.contentHash] =
+        book.storageMode === 'fs-handle' ? 0 : Math.max(0, book.fileSize || 0);
+    }
+  }
+
+  // 2. Medir anotações e ativos por livro
+  const [annotations, assets, searchRecords] = await Promise.all([
+    loadAllPageAnnotations(),
+    loadAllAssets(),
+    (async () => {
+      const tx = db.transaction('searchIndex', 'readonly');
+      return (
+        (await idbReq<SearchIndexPageRecord[]>(
+          tx.objectStore('searchIndex').getAll(),
+        )) ?? []
+      );
+    })(),
+  ]);
+
+  const assetSizeById = new Map<string, number>();
+  for (const a of assets) {
+    assetSizeById.set(a.id, a.blob?.size ?? 0);
+  }
+
+  const annotationStatsByBook: Record<
+    string,
+    { bytes: number; pagesCount: number }
+  > = {};
+  const assetIdsByBook = new Map<string, Set<string>>();
+
+  for (const ann of annotations) {
+    const prev = annotationStatsByBook[ann.contentHash] ?? {
+      bytes: 0,
+      pagesCount: 0,
+    };
+    prev.bytes += estimateJsonBytes(ann);
+    prev.pagesCount += 1;
+    annotationStatsByBook[ann.contentHash] = prev;
+
+    for (const blk of ann.blocks) {
+      if (blk.assetId) {
+        let set = assetIdsByBook.get(ann.contentHash);
+        if (!set) {
+          set = new Set<string>();
+          assetIdsByBook.set(ann.contentHash, set);
+        }
+        set.add(blk.assetId);
+      }
+    }
+  }
+
+  const assetBytesByBook: Record<string, number> = {};
+  for (const [hash, ids] of assetIdsByBook.entries()) {
+    let sum = 0;
+    for (const id of ids) {
+      sum += assetSizeById.get(id) ?? 0;
+    }
+    assetBytesByBook[hash] = sum;
+  }
+
+  // 3. Medir índice de busca por livro
+  const searchStatsByBook: Record<string, { bytes: number; pagesCount: number }> =
+    {};
+  let searchIndexTotalBytes = 0;
+  for (const rec of searchRecords) {
+    const bytes = estimateJsonBytes(rec);
+    searchIndexTotalBytes += bytes;
+    const prev = searchStatsByBook[rec.contentHash] ?? {
+      bytes: 0,
+      pagesCount: 0,
+    };
+    prev.bytes += bytes;
+    prev.pagesCount += 1;
+    searchStatsByBook[rec.contentHash] = prev;
+  }
+
+  const breakdown = aggregateBookStorageBreakdowns({
+    books,
+    pdfBytesByBook,
+    annotationStatsByBook,
+    assetBytesByBook,
+    searchStatsByBook,
+  });
+
+  // 4. Medir CacheStorage (Service Worker / offline cache)
+  let cacheStorageBytes = 0;
+  try {
+    if (typeof caches !== 'undefined') {
+      const names = await caches.keys();
+      for (const name of names) {
+        const cache = await caches.open(name);
+        const requests = await cache.keys();
+        for (const req of requests) {
+          const resp = await cache.match(req);
+          if (resp) {
+            const cl = resp.headers.get('content-length');
+            if (cl && /^\d+$/.test(cl)) {
+              cacheStorageBytes += Number(cl);
+            } else {
+              const buf = await resp.clone().arrayBuffer();
+              cacheStorageBytes += buf.byteLength;
+            }
+          }
+        }
+      }
+    }
+  } catch {
+    // CacheStorage inacessível em contexto restrito
+  }
+
+  // 5. Estimativa global e status de persistência
+  let persisted: boolean | null = null;
+  let quotaBytes: number | null = null;
+  let usageBytes: number | null = null;
+  try {
+    if (navigator.storage) {
+      if (typeof navigator.storage.persisted === 'function') {
+        persisted = await navigator.storage.persisted();
+      }
+      if (typeof navigator.storage.estimate === 'function') {
+        const est = await navigator.storage.estimate();
+        quotaBytes = typeof est.quota === 'number' ? est.quota : null;
+        usageBytes = typeof est.usage === 'number' ? est.usage : null;
+      }
+    }
+  } catch {
+    // Ignorar
+  }
+
+  const userDataTotalBytes = breakdown.reduce(
+    (sum, b) => sum + b.pdfBytes + b.annotationsBytes + b.assetsBytes,
+    0,
+  );
+
+  return {
+    persisted,
+    quotaBytes,
+    usageBytes,
+    cacheStorageBytes,
+    searchIndexTotalBytes,
+    userDataTotalBytes,
+    books: breakdown,
+  };
+}
+
+/**
+ * Limpa caches regeneráveis (CacheStorage do navegador e índice de busca em IndexedDB)
+ * SEM apagar livros, PDFs, anotações, ligações, recortes, coleções ou sessão.
+ */
+export async function clearRuntimeCachePreservingUserData(): Promise<{
+  clearedCachesCount: number;
+  clearedSearchIndexPages: number;
+}> {
+  let clearedCachesCount = 0;
+  try {
+    if (typeof caches !== 'undefined') {
+      const names = await caches.keys();
+      for (const name of names) {
+        const deleted = await caches.delete(name);
+        if (deleted) clearedCachesCount++;
+      }
+    }
+  } catch {
+    // Ignora indisponibilidade de CacheStorage
+  }
+
+  const db = await openDb();
+  const countTx = db.transaction('searchIndex', 'readonly');
+  const clearedSearchIndexPages = await idbReq<number>(
+    countTx.objectStore('searchIndex').count(),
+  );
+
+  const clearTx = db.transaction('searchIndex', 'readwrite');
+  clearTx.objectStore('searchIndex').clear();
+  await txDone(clearTx);
+
+  return {
+    clearedCachesCount,
+    clearedSearchIndexPages: clearedSearchIndexPages ?? 0,
+  };
+}
+
+export async function applyBackupRestorePlan(
+  plan: RestoreExecutionPlan,
+): Promise<void> {
+  // 1. Grava PDFs restaurados primeiro (OPFS / IDB) para já ficarem acessíveis ao abrir
+  for (const pdfItem of plan.pdfsToWrite) {
+    await storePdfBinaryOrHandle({
+      contentHash: pdfItem.contentHash,
+      buffer: pdfItem.buffer,
+      fileHandle: null,
+    });
+  }
+
+  const db = await openDb();
+  const storeNames: string[] = [
+    'books',
+    'collections',
+    'pageAnnotations',
+    'links',
+    'assets',
+  ];
+  if (plan.settingsToWrite) {
+    storeNames.push('settings');
+  }
+
+  const tx = db.transaction(storeNames, 'readwrite');
+  const booksStore = tx.objectStore('books');
+  for (const b of plan.booksToWrite) {
+    booksStore.put(b);
+  }
+  const colsStore = tx.objectStore('collections');
+  for (const c of plan.collectionsToWrite) {
+    colsStore.put(c);
+  }
+  const annStore = tx.objectStore('pageAnnotations');
+  for (const a of plan.annotationsToWrite) {
+    annStore.put(a);
+  }
+  const linksStore = tx.objectStore('links');
+  for (const l of plan.linksToWrite) {
+    linksStore.put(l);
+  }
+  const assetsStore = tx.objectStore('assets');
+  for (const asset of plan.assetsToWrite) {
+    assetsStore.put(asset);
+  }
+  if (plan.settingsToWrite) {
+    tx.objectStore('settings').put({ ...plan.settingsToWrite, id: 'app' });
+  }
+  await txDone(tx);
 }

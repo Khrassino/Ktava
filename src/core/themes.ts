@@ -1,6 +1,7 @@
 import type { CSSProperties } from 'react';
 import type {
   AnimationIntensity,
+  AnnotationToolbarLayout,
   AppSettings,
   AppTheme,
   CoverSize,
@@ -95,6 +96,33 @@ export const ALL_TOOLBAR_ITEMS: Array<{
   { id: 'pageAppearance', label: 'Aparência da página e contraste' },
   { id: 'annotate', label: 'Modo de anotação e margens' },
   { id: 'fullscreen', label: 'Tela cheia' },
+];
+
+export const ANNOTATION_TOOLBAR_LAYOUTS: Array<{
+  id: AnnotationToolbarLayout;
+  label: string;
+  description: string;
+}> = [
+  {
+    id: 'classica',
+    label: 'Clássica',
+    description: 'Barra horizontal atual com todas as canetas e opções visíveis.',
+  },
+  {
+    id: 'organizada',
+    label: 'Organizada',
+    description: 'Grupos separados por função com cor e espessura diretas.',
+  },
+  {
+    id: 'minimalista',
+    label: 'Minimalista',
+    description: 'Faixa central compacta com recursos extras reunidos em "Mais".',
+  },
+  {
+    id: 'contextual',
+    label: 'Flutuante',
+    description: 'Painéis flutuantes e arrastáveis de ferramentas, cor e espessura.',
+  },
 ];
 
 export const DEFAULT_PAGE_APPEARANCE: PageAppearanceConfig = {

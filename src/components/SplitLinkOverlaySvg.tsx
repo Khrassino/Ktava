@@ -141,7 +141,9 @@ export const SplitLinkOverlaySvg: React.FC<SplitLinkOverlaySvgProps> = ({
     const stageEl = splitStageRef.current;
     if (!stageEl) return;
 
+    let rafId: number | null = null;
     const computeAndSync = () => {
+      rafId = null;
       const splitRect = stageEl.getBoundingClientRect();
       const splitOrigin = { left: splitRect.left, top: splitRect.top };
 
@@ -151,7 +153,9 @@ export const SplitLinkOverlaySvg: React.FC<SplitLinkOverlaySvgProps> = ({
           `[data-pane-slot="${slot}"]`,
         );
         if (!paneEl) return offsets;
-        const bands = paneEl.querySelectorAll<HTMLElement>('[data-band-page]');
+        const bands = paneEl.querySelectorAll<HTMLElement>(
+          '[data-band-page]:not([data-placeholder-page])',
+        );
         for (const el of bands) {
           const pNum = Number(el.dataset.bandPage);
           if (!Number.isFinite(pNum) || pNum <= 0) continue;
@@ -284,10 +288,20 @@ export const SplitLinkOverlaySvg: React.FC<SplitLinkOverlaySvgProps> = ({
       });
     };
 
+    const scheduleSync = () => {
+      if (rafId !== null) return;
+      rafId = window.requestAnimationFrame(computeAndSync);
+    };
+
     computeAndSync();
-    const ro = new ResizeObserver(computeAndSync);
+    const ro = new ResizeObserver(scheduleSync);
     ro.observe(stageEl);
-    return () => ro.disconnect();
+    return () => {
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+      }
+      ro.disconnect();
+    };
   }, [
     splitStageRef,
     leftPaneRef,
