@@ -12,7 +12,9 @@ import './index.css';
 
 installGlobalErrorHandlers();
 
-if ('serviceWorker' in navigator) {
+// The desktop build uses Electron's app:// origin and its own application
+// lifecycle. PWA service-worker registration is only needed in browser builds.
+if (window.location.protocol !== 'app:' && 'serviceWorker' in navigator) {
   const updateSW = registerSW({
     immediate: true,
     onRegisteredSW(_swUrl, registration) {
