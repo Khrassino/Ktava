@@ -44,6 +44,7 @@ import {
   saveBook,
   saveCollection,
   saveSettings,
+  updateCollection,
   saveWorkspaceSession,
   saveWorkspaceSessionSyncMirror,
 } from './storage/db';
@@ -59,6 +60,7 @@ import type {
   BookReadingState,
   BookRecord,
   CollectionRecord,
+  NotebookVariant,
   WorkspaceSessionState,
 } from './types/ktava';
 
@@ -95,6 +97,7 @@ export default function App() {
   sessionRef.current = session;
   const sessionSaveTimerRef = useRef<number | null>(null);
   const bookSyncTimersRef = useRef<Map<string, number>>(new Map());
+  const pendingImportVariantRef = useRef<NotebookVariant | null>(null);
 
   // Carrega biblioteca, coleções, configurações e sessão persistida do IndexedDB/localStorage
   useEffect(() => {
@@ -217,7 +220,11 @@ export default function App() {
   }, []);
 
   const processImports = useCallback(
-    async (inputs: ImportInput[], openFirstImported = false) => {
+    async (
+      inputs: ImportInput[],
+      openFirstImported = false,
+      defaultVariant?: NotebookVariant | null,
+    ) => {
       if (inputs.length === 0) return;
       setIsImporting(true);
       setImportError(null);
@@ -225,7 +232,11 @@ export default function App() {
         let currentBooks = [...books];
         let firstImported: BookRecord | null = null;
         for (const item of inputs) {
-          const outcome = await importPdfFile(item, currentBooks);
+          const variant = item.notebookVariant ?? defaultVariant ?? undefined;
+          const outcome = await importPdfFile(
+            variant ? { ...item, notebookVariant: variant } : item,
+            currentBooks,
+          );
           if (outcome.alreadyExisted) {
             currentBooks = currentBooks.map((b) =>
               b.contentHash === outcome.book.contentHash ? outcome.book : b,
@@ -256,6 +267,8 @@ export default function App() {
 
   const handleImportFileList = useCallback(
     (files: FileList | null) => {
+      const preferredVariant = pendingImportVariantRef.current;
+      pendingImportVariantRef.current = null;
       if (!files || files.length === 0) return;
       const pdfs: ImportInput[] = Array.from(files)
         .filter(
@@ -263,29 +276,38 @@ export default function App() {
             f.type === 'application/pdf' ||
             f.name.toLowerCase().endsWith('.pdf'),
         )
-        .map((file) => ({ file, fileHandle: null }));
+        .map((file) => ({
+          file,
+          fileHandle: null,
+          ...(preferredVariant ? { notebookVariant: preferredVariant } : {}),
+        }));
       if (pdfs.length === 0) {
         setImportError('Selecione apenas arquivos no formato PDF.');
         return;
       }
-      void processImports(pdfs);
+      void processImports(pdfs, false, preferredVariant);
     },
     [processImports],
   );
 
-  const handleOpenNativePicker = useCallback(async () => {
-    const handles = await tryOpenFilePickerHandles();
-    if (handles === null) {
-      const input = document.querySelector<HTMLInputElement>(
-        '[data-testid="pdf-file-input"]',
-      );
-      input?.click();
-      return;
-    }
-    if (handles.length > 0) {
-      await processImports(handles);
-    }
-  }, [processImports]);
+  const handleOpenNativePicker = useCallback(
+    async (preferredVariant?: NotebookVariant) => {
+      pendingImportVariantRef.current = preferredVariant ?? null;
+      const handles = await tryOpenFilePickerHandles();
+      if (handles === null) {
+        const input = document.querySelector<HTMLInputElement>(
+          '[data-testid="pdf-file-input"]',
+        );
+        input?.click();
+        return;
+      }
+      pendingImportVariantRef.current = null;
+      if (handles.length > 0) {
+        await processImports(handles, false, preferredVariant ?? null);
+      }
+    },
+    [processImports],
+  );
 
   // Suporte global a arrastar e soltar PDFs
   useEffect(() => {
@@ -309,10 +331,12 @@ export default function App() {
       }
     };
     const onDrop = async (e: DragEvent) => {
-      e.preventDefault();
       dragCounter = 0;
       setIsDraggingFile(false);
       if (!e.dataTransfer) return;
+      const hasFiles = e.dataTransfer.types.includes('Files');
+      if (!hasFiles) return;
+      e.preventDefault();
       const inputs = await extractDroppedPdfInputs(e.dataTransfer);
       if (inputs.length > 0) {
         await processImports(inputs);
@@ -499,22 +523,64 @@ export default function App() {
     setSession((prev) => closeTabsForRemovedBook(prev, contentHash));
   }, []);
 
-  const handleCreateCollection = useCallback(async (name: string) => {
-    const slug = name
-      .trim()
-      .toLocaleLowerCase('pt-BR')
-      .replace(/[^a-z0-9]+/gi, '-');
-    const col: CollectionRecord = {
-      id: `${slug || 'col'}-${Date.now().toString(36)}`,
-      name: name.trim(),
-      createdAt: Date.now(),
-    };
-    await saveCollection(col);
-    setCollections((prev) =>
-      [...prev, col].sort((a, b) => a.name.localeCompare(b.name, 'pt-BR')),
-    );
-    return col;
-  }, []);
+  const handleCreateCollection = useCallback(
+    async (
+      name: string,
+      options?: Partial<
+        Pick<CollectionRecord, 'kind' | 'palette' | 'texture' | 'labelCode'>
+      >,
+    ) => {
+      const slug = name
+        .trim()
+        .toLocaleLowerCase('pt-BR')
+        .replace(/[^a-z0-9]+/gi, '-');
+      const col: CollectionRecord = {
+        id: `${slug || 'col'}-${Date.now().toString(36)}`,
+        name: name.trim(),
+        createdAt: Date.now(),
+        kind: options?.kind ?? 'pasta',
+        palette: options?.palette ?? 'kraft',
+        texture: options?.texture ?? 'papel',
+        labelCode: options?.labelCode?.trim() || undefined,
+      };
+      await saveCollection(col);
+      setCollections((prev) =>
+        [...prev, col].sort((a, b) => a.name.localeCompare(b.name, 'pt-BR')),
+      );
+      return col;
+    },
+    [],
+  );
+
+  const handleUpdateCollection = useCallback(
+    async (
+      collectionId: string,
+      patch: Partial<
+        Pick<CollectionRecord, 'name' | 'kind' | 'palette' | 'texture' | 'labelCode'>
+      >,
+    ) => {
+      const updated = await updateCollection(collectionId, patch);
+      if (!updated) return null;
+      setCollections((prev) =>
+        prev
+          .map((c) => (c.id === collectionId ? updated : c))
+          .sort((a, b) => a.name.localeCompare(b.name, 'pt-BR')),
+      );
+      if (
+        patch.name &&
+        settings.homeSections.some((s) => s.collectionId === collectionId)
+      ) {
+        handleUpdateSettings({
+          ...settings,
+          homeSections: settings.homeSections.map((s) =>
+            s.collectionId === collectionId ? { ...s, title: updated.name } : s,
+          ),
+        });
+      }
+      return updated;
+    },
+    [settings, handleUpdateSettings],
+  );
 
   const handleRenameCollection = useCallback(
     async (collectionId: string, newName: string) => {
@@ -712,7 +778,7 @@ export default function App() {
             onUpdateBook={handleSaveBook}
             onOpenSettings={() => setIsSettingsOpen(true)}
             onOpenPenTest={() => setIsPenTestOpen(true)}
-            onReimportRequest={handleOpenNativePicker}
+            onReimportRequest={() => void handleOpenNativePicker()}
           />
         </ErrorBoundary>
       ) : (
@@ -734,6 +800,7 @@ export default function App() {
           onOpenBackupModal={(tab) => setBackupModalTab(tab)}
           onUpdateSettings={handleUpdateSettings}
           onCreateCollection={handleCreateCollection}
+          onUpdateCollection={handleUpdateCollection}
           onRenameCollection={handleRenameCollection}
           onDeleteCollection={handleDeleteCollection}
           onSaveBook={handleSaveBook}

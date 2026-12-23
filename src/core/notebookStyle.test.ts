@@ -1,13 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  ADD_IMPORT_PRESETS,
   buildBookAnnotationSummaries,
   computeProximityOpenAmount,
   getNotebookEphemeraLevel,
+  getNotebookMotionFamily,
   getNotebookVariantLabel,
   NOTEBOOK_VARIANTS,
   pickNotebookPalette,
   pickNotebookVariant,
+  resolveImportPresetVariant,
 } from './notebookStyle.ts';
 import type { LinkRecord, PageAnnotationRecord } from '../types/ktava.ts';
 
@@ -19,16 +22,32 @@ test('pickNotebookPalette returns deterministic valid palette entries', () => {
   assert.match(a.spine, /^#/);
 });
 
-test('pickNotebookVariant respects override, stays deterministic, and spreads across variants', () => {
-  assert.equal(pickNotebookVariant('any-seed', 'espiral'), 'espiral');
-  assert.equal(pickNotebookVariant('same-seed'), pickNotebookVariant('same-seed'));
-  assert.equal(getNotebookVariantLabel('elastico'), 'Elástico');
+test('pickNotebookVariant defaults to arredondada and respects explicit overrides', () => {
+  assert.equal(pickNotebookVariant('any-seed'), 'arredondada');
+  assert.equal(pickNotebookVariant('any-seed', 'pilha'), 'pilha');
+  assert.equal(pickNotebookVariant('any-seed', 'folha'), 'folha');
+  assert.equal(pickNotebookVariant('any-seed', 'destacavel'), 'destacavel');
+  assert.equal(getNotebookVariantLabel('arredondada'), 'Arredondada');
+  assert.equal(getNotebookVariantLabel('destacavel'), 'Destacável');
+  assert.equal(NOTEBOOK_VARIANTS.length, 8);
+});
 
-  const seen = new Set<string>();
-  for (let i = 0; i < 60; i++) {
-    seen.add(pickNotebookVariant(`book-hash-${i}`));
-  }
-  assert.equal(seen.size, NOTEBOOK_VARIANTS.length);
+test('ADD_IMPORT_PRESETS maps arquivo, nota, and livro to distinct aesthetics', () => {
+  assert.equal(ADD_IMPORT_PRESETS.length, 3);
+  assert.equal(resolveImportPresetVariant('arquivo'), 'arredondada');
+  assert.equal(resolveImportPresetVariant('nota'), 'destacavel');
+  assert.equal(resolveImportPresetVariant('livro'), 'couro');
+});
+
+test('getNotebookMotionFamily classifies books, stacks, and loose sheets accurately', () => {
+  assert.equal(getNotebookMotionFamily('arredondada'), 'book');
+  assert.equal(getNotebookMotionFamily('couro'), 'book');
+  assert.equal(getNotebookMotionFamily('espiral'), 'book');
+  assert.equal(getNotebookMotionFamily('elastico'), 'book');
+  assert.equal(getNotebookMotionFamily('tecido'), 'book');
+  assert.equal(getNotebookMotionFamily('pilha'), 'stack');
+  assert.equal(getNotebookMotionFamily('folha'), 'sheet');
+  assert.equal(getNotebookMotionFamily('destacavel'), 'sheet');
 });
 
 test('computeProximityOpenAmount eases smoothly from 0 at edge to 1 inside book', () => {
@@ -45,7 +64,7 @@ test('computeProximityOpenAmount eases smoothly from 0 at edge to 1 inside book'
   assert.ok(near > mid && near < 1);
 });
 
-test('getNotebookEphemeraLevel maps annotation totals across progressive levels 0..5', () => {
+test('getNotebookEphemeraLevel maps annotation totals and annotated pages across levels 0..5', () => {
   assert.equal(getNotebookEphemeraLevel(0), 0);
   assert.equal(getNotebookEphemeraLevel(1), 1);
   assert.equal(getNotebookEphemeraLevel(2), 1);
@@ -57,6 +76,8 @@ test('getNotebookEphemeraLevel maps annotation totals across progressive levels 
   assert.equal(getNotebookEphemeraLevel(29), 4);
   assert.equal(getNotebookEphemeraLevel(30), 5);
   assert.equal(getNotebookEphemeraLevel(120), 5);
+  // Espalhar anotações por várias páginas aumenta o nível progressivamente
+  assert.ok(getNotebookEphemeraLevel(6, 5) > getNotebookEphemeraLevel(6, 1));
 });
 
 test('buildBookAnnotationSummaries aggregates strokes, blocks, anchors, colors, and cross-book links', () => {

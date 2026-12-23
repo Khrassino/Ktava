@@ -1459,7 +1459,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <div>
                     <h3 className="text-sm font-semibold">Intensidade das animações</h3>
                     <p className="text-xs" style={{ color: 'var(--kt-text-muted)' }}>
-                      Controla as transições da interface e a grade de pontos interativa da biblioteca.
+                      Controla as transições da interface, a grade de pontos e as animações por aproximação das capas.
                     </p>
                   </div>
                   <div className="grid grid-cols-3 gap-2">

@@ -1,9 +1,24 @@
 import React, { useEffect, useRef } from 'react';
-import { BookOpen, MoreHorizontal, Pin, Star, ZoomIn } from 'lucide-react';
-import type { BookRecord } from '../types/ktava';
+import {
+  Archive,
+  BookOpen,
+  Check,
+  Folder,
+  Library,
+  MoreHorizontal,
+  Pin,
+  Star,
+  ZoomIn,
+} from 'lucide-react';
+import {
+  getOrganizerPalette,
+  resolveOrganizerKind,
+} from '../core/organizerStyle';
+import type { BookRecord, CollectionRecord } from '../types/ktava';
 
 interface BookContextMenuProps {
   book: BookRecord;
+  collections?: CollectionRecord[];
   x: number;
   y: number;
   onClose: () => void;
@@ -12,10 +27,12 @@ interface BookContextMenuProps {
   onToggleFavorite: (book: BookRecord) => void;
   onTogglePin: (book: BookRecord) => void;
   onManageBook: (book: BookRecord) => void;
+  onToggleCollection?: (book: BookRecord, collectionId: string) => void;
 }
 
 export const BookContextMenu: React.FC<BookContextMenuProps> = ({
   book,
+  collections = [],
   x,
   y,
   onClose,
@@ -24,6 +41,7 @@ export const BookContextMenu: React.FC<BookContextMenuProps> = ({
   onToggleFavorite,
   onTogglePin,
   onManageBook,
+  onToggleCollection,
 }) => {
   const menuRef = useRef<HTMLDivElement | null>(null);
 
@@ -50,8 +68,9 @@ export const BookContextMenu: React.FC<BookContextMenuProps> = ({
     };
   }, [onClose]);
 
-  const menuW = 212;
-  const menuH = 220;
+  const showOrganizers = collections.length > 0 && Boolean(onToggleCollection);
+  const menuW = 224;
+  const menuH = 220 + (showOrganizers ? Math.min(collections.length, 4) * 32 + 32 : 0);
   const clampedX = Math.max(12, Math.min(x, window.innerWidth - menuW - 12));
   const clampedY = Math.max(12, Math.min(y, window.innerHeight - menuH - 12));
 
@@ -61,7 +80,7 @@ export const BookContextMenu: React.FC<BookContextMenuProps> = ({
       role="menu"
       aria-label={`Ações para ${book.title}`}
       data-testid="book-context-menu"
-      className="kt-modal-panel fixed z-[70] w-[212px] overflow-hidden rounded-xl border p-1.5 shadow-2xl backdrop-blur-md"
+      className="kt-modal-panel fixed z-[70] w-[224px] overflow-hidden rounded-xl border p-1.5 shadow-2xl backdrop-blur-md"
       style={{
         left: clampedX,
         top: clampedY,
@@ -165,6 +184,61 @@ export const BookContextMenu: React.FC<BookContextMenuProps> = ({
         <MoreHorizontal size={14} strokeWidth={1.75} />
         <span>Opções e capa...</span>
       </button>
+
+      {showOrganizers && onToggleCollection && (
+        <>
+          <div
+            className="my-1 h-px"
+            style={{ backgroundColor: 'var(--kt-border)' }}
+          />
+          <div
+            className="px-2.5 py-1 text-[10px] font-semibold tracking-wide uppercase"
+            style={{ color: 'var(--kt-text-muted)' }}
+          >
+            Organizadores
+          </div>
+          <div className="max-h-36 space-y-0.5 overflow-y-auto">
+            {collections.map((col) => {
+              const inside = book.collectionIds.includes(col.id);
+              const kind = resolveOrganizerKind(col.kind);
+              const palette = getOrganizerPalette(col.palette);
+              const Icon =
+                kind === 'caixa' ? Archive : kind === 'box' ? Library : Folder;
+              return (
+                <button
+                  key={col.id}
+                  type="button"
+                  role="menuitemcheckbox"
+                  aria-checked={inside}
+                  onClick={() => {
+                    onToggleCollection(book, col.id);
+                    onClose();
+                  }}
+                  className="kt-sidebar-item flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs font-medium"
+                  style={{ color: 'var(--kt-text)' }}
+                >
+                  <span className="flex min-w-0 items-center gap-2">
+                    <Icon
+                      size={13}
+                      strokeWidth={1.8}
+                      className="shrink-0"
+                      style={{ color: palette.base }}
+                    />
+                    <span className="truncate">{col.name}</span>
+                  </span>
+                  {inside && (
+                    <Check
+                      size={13}
+                      strokeWidth={2.2}
+                      style={{ color: 'var(--kt-accent)' }}
+                    />
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        </>
+      )}
     </div>
   );
 };

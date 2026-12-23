@@ -28,14 +28,78 @@ export interface NotebookVariantMeta {
   description: string;
 }
 
+export type NotebookMotionFamily = 'book' | 'stack' | 'sheet';
+
 export const NOTEBOOK_VARIANTS: NotebookVariantMeta[] = [
-  { id: 'couro', label: 'Couro', description: 'Capa dura granulada com costura' },
+  { id: 'arredondada', label: 'Arredondada', description: 'Capa cheia com bordas arredondadas' },
+  { id: 'couro', label: 'Couro', description: 'Textura de couro com costura nas bordas' },
   { id: 'espiral', label: 'Espiral', description: 'Encadernação com anéis metálicos' },
-  { id: 'elastico', label: 'Elástico', description: 'Cinta de papel e fecho elástico' },
-  { id: 'tecido', label: 'Tecido', description: 'Capa clara com lombada colorida' },
-  { id: 'xadrez', label: 'Xadrez', description: 'Capa quadriculada com etiqueta' },
-  { id: 'ondas', label: 'Ondas', description: 'Camadas curvas em bloco de cor' },
+  { id: 'elastico', label: 'Elástico', description: 'Cinta lisa e fecho elástico' },
+  { id: 'tecido', label: 'Tecido', description: 'Lombada lateral em tecido colorido' },
+  { id: 'pilha', label: 'Pilha', description: 'Pilha de papéis empilhados' },
+  { id: 'folha', label: 'Folha', description: 'Folha de caderno destacada com furos' },
+  { id: 'destacavel', label: 'Destacável', description: 'Folha com picote destacável no topo' },
 ];
+
+export function getNotebookMotionFamily(variant: NotebookVariant): NotebookMotionFamily {
+  if (variant === 'pilha') return 'stack';
+  if (variant === 'folha' || variant === 'destacavel') return 'sheet';
+  return 'book';
+}
+
+export function getNotebookOuterRadius(
+  variant: NotebookVariant,
+  size: 'sm' | 'lg',
+): string {
+  const isLg = size === 'lg';
+  if (variant === 'arredondada' || variant === 'pilha') {
+    return isLg ? '20px' : '14px';
+  }
+  if (variant === 'folha') {
+    return isLg ? '6px' : '4px';
+  }
+  if (variant === 'destacavel') {
+    return isLg ? '8px 8px 5px 5px' : '6px 6px 3px 3px';
+  }
+  if (isLg) {
+    return variant === 'espiral' ? '8px 18px 18px 8px' : '6px 18px 18px 6px';
+  }
+  return variant === 'espiral' ? '5px 12px 12px 5px' : '3px 12px 12px 3px';
+}
+
+export type AddImportPresetId = 'arquivo' | 'nota' | 'livro';
+
+export interface AddImportPresetMeta {
+  id: AddImportPresetId;
+  label: string;
+  description: string;
+  variant: NotebookVariant;
+}
+
+export const ADD_IMPORT_PRESETS: AddImportPresetMeta[] = [
+  {
+    id: 'arquivo',
+    label: 'Arquivo',
+    description: 'Capa arredondada',
+    variant: 'arredondada',
+  },
+  {
+    id: 'nota',
+    label: 'Nota',
+    description: 'Bloco destacável',
+    variant: 'destacavel',
+  },
+  {
+    id: 'livro',
+    label: 'Livro',
+    description: 'Capa de couro',
+    variant: 'couro',
+  },
+];
+
+export function resolveImportPresetVariant(preset: AddImportPresetId): NotebookVariant {
+  return ADD_IMPORT_PRESETS.find((item) => item.id === preset)?.variant ?? 'arredondada';
+}
 
 export const NOTEBOOK_PALETTES: NotebookPalette[] = [
   {
@@ -160,23 +224,23 @@ export function pickNotebookPalette(seed: string): NotebookPalette {
 }
 
 export function pickNotebookVariant(
-  seed: string,
+  _seed: string,
   override?: NotebookVariant,
 ): NotebookVariant {
   if (override && NOTEBOOK_VARIANTS.some((v) => v.id === override)) {
     return override;
   }
-  const hash = hashSeed(`variant:${seed}`);
-  return NOTEBOOK_VARIANTS[hash % NOTEBOOK_VARIANTS.length].id;
+  // Padrão automático: capa cheia com todas as bordas arredondadas
+  return 'arredondada';
 }
 
 export function getNotebookVariantLabel(variant: NotebookVariant): string {
-  return NOTEBOOK_VARIANTS.find((v) => v.id === variant)?.label ?? 'Couro';
+  return NOTEBOOK_VARIANTS.find((v) => v.id === variant)?.label ?? 'Arredondada';
 }
 
 /**
- * Calcula o quanto a capa do caderno deve se entreabrir (0..1) conforme a
- * proximidade do ponteiro do mouse em relação ao centro do caderno.
+ * Calcula o quanto a capa/pilha/folha deve reagir (0..1) conforme a
+ * proximidade do ponteiro do mouse em relação ao centro do livro.
  */
 export function computeProximityOpenAmount(
   pointerX: number,
@@ -193,20 +257,25 @@ export function computeProximityOpenAmount(
   const dist = Math.hypot(dx, dy);
   if (dist >= radius) return 0;
   const t = 1 - dist / radius;
-  // Smoothstep cúbico para abertura natural sem salto na borda do raio
+  // Smoothstep cúbico para resposta natural sem salto na borda do raio
   return t * t * (3 - 2 * t);
 }
 
 /**
- * Calcula o nível visual (0..5) de notas e inserções saindo do caderno
- * com base na quantidade real de anotações e ligações do livro.
+ * Calcula o nível visual (0..5) de notas e inserções saindo do livro
+ * com base na quantidade real de anotações, ligações e páginas anotadas.
  */
-export function getNotebookEphemeraLevel(totalAnnotations: number): 0 | 1 | 2 | 3 | 4 | 5 {
+export function getNotebookEphemeraLevel(
+  totalAnnotations: number,
+  annotatedPagesCount = 0,
+): 0 | 1 | 2 | 3 | 4 | 5 {
   if (totalAnnotations <= 0) return 0;
-  if (totalAnnotations <= 2) return 1;
-  if (totalAnnotations <= 6) return 2;
-  if (totalAnnotations <= 14) return 3;
-  if (totalAnnotations <= 29) return 4;
+  // Anotar em mais páginas espalha mais marcadores e notas pelo livro
+  const score = totalAnnotations + Math.max(0, annotatedPagesCount - 1) * 2;
+  if (score <= 2) return 1;
+  if (score <= 6) return 2;
+  if (score <= 14) return 3;
+  if (score <= 29) return 4;
   return 5;
 }
 

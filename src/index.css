@@ -293,6 +293,10 @@ body,
   transform: none;
 }
 
+[data-animations="desativada"] [data-notebook-cover="true"] {
+  --nb-open: 0 !important;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

@@ -2,6 +2,7 @@ import React from 'react';
 import { BookOpen, MoreHorizontal, Pin, Star } from 'lucide-react';
 import { getBookProgressPercent } from '../core/homeSections';
 import type {
+  AnimationIntensity,
   BookAnnotationSummary,
   BookRecord,
   HomeCardVisibility,
@@ -14,12 +15,18 @@ interface BookCardProps {
   featured?: boolean;
   visibility: HomeCardVisibility;
   annotationSummary?: BookAnnotationSummary;
+  animationIntensity?: AnimationIntensity;
   onOpen: (book: BookRecord) => void;
   onToggleFavorite: (book: BookRecord) => void;
   onTogglePin: (book: BookRecord) => void;
   onManageBook: (book: BookRecord) => void;
   onContextMenuBook?: (book: BookRecord, x: number, y: number) => void;
   suppressTooltip?: boolean;
+  onStartPointerDrag?: (book: BookRecord, e: React.PointerEvent) => void;
+  isDragging?: boolean;
+  shouldSuppressClick?: () => boolean;
+  shelfItemKey?: string;
+  reorderIndicator?: 'before' | 'after' | null;
 }
 
 function formatLastReadDate(timestamp: number | null): string {
@@ -42,21 +49,42 @@ export const BookCard: React.FC<BookCardProps> = ({
   featured = false,
   visibility,
   annotationSummary,
+  animationIntensity = 'normal',
   onOpen,
   onToggleFavorite,
   onTogglePin,
   onManageBook,
   onContextMenuBook,
   suppressTooltip = false,
+  onStartPointerDrag,
+  isDragging = false,
+  shouldSuppressClick,
+  shelfItemKey,
+  reorderIndicator = null,
 }) => {
   const progress = getBookProgressPercent(book);
   const lastReadText = formatLastReadDate(book.lastReadAt);
+
+  const handleOpenClick = () => {
+    if (shouldSuppressClick?.()) return;
+    onOpen(book);
+  };
 
   const handleContextMenu = (e: React.MouseEvent) => {
     if (!onContextMenuBook) return;
     e.preventDefault();
     e.stopPropagation();
     onContextMenuBook(book, e.clientX, e.clientY);
+  };
+
+  const handleMenuButtonClick = (e: React.MouseEvent<HTMLButtonElement>) => {
+    e.stopPropagation();
+    if (onContextMenuBook) {
+      const rect = e.currentTarget.getBoundingClientRect();
+      onContextMenuBook(book, rect.right, rect.bottom + 6);
+      return;
+    }
+    onManageBook(book);
   };
 
   if (featured) {
@@ -139,9 +167,9 @@ export const BookCard: React.FC<BookCardProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() => onManageBook(book)}
+                onClick={handleMenuButtonClick}
                 aria-label={`Opções de ${book.title}`}
-                title="Opções do livro e capa"
+                title="Ações do livro"
                 className="kt-btn flex h-8 w-8 items-center justify-center rounded-lg border border-transparent"
                 style={{ color: 'var(--kt-text-muted)' }}
               >
@@ -207,16 +235,20 @@ export const BookCard: React.FC<BookCardProps> = ({
   if (layout === 'lista') {
     return (
       <article
+        onPointerDown={(e) => onStartPointerDrag?.(book, e)}
+        onDragStart={(e) => e.preventDefault()}
         onContextMenu={handleContextMenu}
-        className="kt-card group flex items-center justify-between gap-3 rounded-lg border px-3 py-2.5"
+        className={`kt-card group flex items-center justify-between gap-3 rounded-lg border px-3 py-2.5 kt-transition ${isDragging ? 'border-dashed opacity-45 scale-[0.99]' : ''}`}
         style={{
-          backgroundColor: 'var(--kt-surface)',
-          borderColor: 'var(--kt-border)',
+          backgroundColor: isDragging ? 'transparent' : 'var(--kt-surface)',
+          borderColor: isDragging
+            ? 'color-mix(in srgb, var(--kt-accent) 45%, var(--kt-border))'
+            : 'var(--kt-border)',
         }}
       >
         <button
           type="button"
-          onClick={() => onOpen(book)}
+          onClick={handleOpenClick}
           title={book.title}
           className="flex min-w-0 flex-1 items-center gap-3 text-left"
         >
@@ -234,6 +266,7 @@ export const BookCard: React.FC<BookCardProps> = ({
                 src={book.coverDataUrl}
                 alt={`Capa de ${book.title}`}
                 className="h-full w-full object-cover"
+                draggable={false}
               />
             ) : (
               <div className="flex h-full w-full items-center justify-center">
@@ -269,7 +302,7 @@ export const BookCard: React.FC<BookCardProps> = ({
           </div>
         </button>
 
-        <div className="flex shrink-0 items-center gap-1">
+        <div className="flex shrink-0 items-center gap-1" data-no-drag="true">
           <button
             type="button"
             onClick={() => onTogglePin(book)}
@@ -304,9 +337,9 @@ export const BookCard: React.FC<BookCardProps> = ({
           </button>
           <button
             type="button"
-            onClick={() => onManageBook(book)}
+            onClick={handleMenuButtonClick}
             aria-label={`Opções de ${book.title}`}
-            title="Opções do livro e capa"
+            title="Ações do livro"
             className="kt-btn flex h-8 w-8 items-center justify-center rounded-lg border border-transparent"
             style={{ color: 'var(--kt-text-muted)' }}
           >
@@ -319,8 +352,14 @@ export const BookCard: React.FC<BookCardProps> = ({
 
   return (
     <article
+      onPointerDown={(e) => onStartPointerDrag?.(book, e)}
+      onDragStart={(e) => e.preventDefault()}
       onContextMenu={handleContextMenu}
-      className="group relative flex flex-col items-center hover:z-30 focus-within:z-30"
+      data-book-hash={book.contentHash}
+      data-shelf-item-key={shelfItemKey}
+      data-book-dragging={isDragging ? 'true' : 'false'}
+      data-reorder-indicator={reorderIndicator ?? undefined}
+      className={`group relative flex flex-col items-center ${reorderIndicator ? '' : 'hover:z-30 focus-within:z-30'}`}
       style={{
         width: layout === 'carrossel' ? 'var(--kt-cover-min-px)' : undefined,
         flexShrink: layout === 'carrossel' ? 0 : undefined,
@@ -328,11 +367,24 @@ export const BookCard: React.FC<BookCardProps> = ({
     >
       {/* Caderno físico flutuando diretamente sobre a grade de pontos */}
       <div className="relative w-full p-2.5 sm:p-3">
+        {/* Espaço tracejado discreto deixado na mesa enquanto o item é carregado */}
+        {isDragging && (
+          <div
+            aria-hidden="true"
+            data-testid="book-drag-origin-slot"
+            className="pointer-events-none absolute inset-2.5 rounded-[14px] border-2 border-dashed kt-transition sm:inset-3"
+            style={{
+              borderColor: 'color-mix(in srgb, var(--kt-border) 95%, var(--kt-text-muted))',
+              backgroundColor: 'color-mix(in srgb, var(--kt-surface) 38%, transparent)',
+            }}
+          />
+        )}
+
         <button
           type="button"
-          onClick={() => onOpen(book)}
+          onClick={handleOpenClick}
           aria-label={`Abrir ${book.title}`}
-          className="kt-transition block w-full cursor-pointer text-left focus-visible:outline-2 focus-visible:outline-[var(--kt-accent)] focus-visible:outline-offset-4 group-hover:-translate-y-1.5 group-hover:scale-[1.02]"
+          className={`kt-transition block w-full text-left focus-visible:outline-2 focus-visible:outline-[var(--kt-accent)] focus-visible:outline-offset-4 ${isDragging ? 'pointer-events-none opacity-0' : 'cursor-pointer group-hover:-translate-y-1'}`}
           style={{
             borderRadius: '4px 12px 12px 4px',
           }}
@@ -340,12 +392,13 @@ export const BookCard: React.FC<BookCardProps> = ({
           <NotebookCover
             book={book}
             annotationSummary={annotationSummary}
+            animationIntensity={animationIntensity}
             size="sm"
           />
         </button>
 
         {/* Indicadores discretos de fixado/favorito no canto superior esquerdo */}
-        {(book.isPinned || book.isFavorite) && (
+        {!isDragging && (book.isPinned || book.isFavorite) && (
           <div className="pointer-events-none absolute top-4.5 left-5.5 z-20 flex items-center gap-1 kt-transition group-hover:opacity-0">
             {book.isPinned && (
               <span
@@ -375,7 +428,11 @@ export const BookCard: React.FC<BookCardProps> = ({
         )}
 
         {/* Ações rápidas discretas reveladas apenas ao passar o mouse (botão direito também abre Inspecionar) */}
-        <div className="absolute top-4.5 right-4.5 z-20 flex items-center gap-1 opacity-0 kt-transition group-hover:opacity-100 focus-within:opacity-100">
+        {!isDragging && (
+          <div
+            data-no-drag="true"
+            className="absolute top-4.5 right-4.5 z-20 flex items-center gap-1 opacity-0 kt-transition group-hover:opacity-100 focus-within:opacity-100"
+          >
           <button
             type="button"
             onClick={(e) => {
@@ -403,12 +460,9 @@ export const BookCard: React.FC<BookCardProps> = ({
           </button>
           <button
             type="button"
-            onClick={(e) => {
-              e.stopPropagation();
-              onManageBook(book);
-            }}
+            onClick={handleMenuButtonClick}
             aria-label={`Opções de ${book.title}`}
-            title="Opções do livro e capa"
+            title="Ações do livro"
             className="kt-btn flex h-7 w-7 items-center justify-center rounded-md border shadow-sm backdrop-blur-sm"
             style={{
               backgroundColor: 'color-mix(in srgb, var(--kt-surface) 92%, transparent)',
@@ -418,11 +472,12 @@ export const BookCard: React.FC<BookCardProps> = ({
           >
             <MoreHorizontal size={12} strokeWidth={1.85} />
           </button>
-        </div>
+          </div>
+        )}
       </div>
 
       {/* Descrição simples (nome do livro) revelada ao passar o mouse */}
-      {visibility.showTitle && !suppressTooltip && (
+      {visibility.showTitle && !suppressTooltip && !isDragging && (
         <div
           role="tooltip"
           className="kt-transition pointer-events-none absolute top-full left-1/2 z-40 mt-1 w-max max-w-[220px] -translate-x-1/2 translate-y-1 rounded-lg border px-2.5 py-1.5 text-center text-xs font-medium leading-snug opacity-100 shadow-xl backdrop-blur-md md:opacity-0 md:group-hover:translate-y-0 md:group-hover:opacity-100 md:group-focus-within:translate-y-0 md:group-focus-within:opacity-100"

@@ -4,7 +4,7 @@ import {
   generateSmartBookCover,
   openPdfDocument,
 } from '../pdf/pdfEngine';
-import type { BookRecord } from '../types/ktava';
+import type { BookRecord, NotebookVariant } from '../types/ktava';
 import {
   saveBook,
   storePdfBinaryOrHandle,
@@ -14,6 +14,7 @@ import {
 export interface ImportInput {
   file: File;
   fileHandle?: FileSystemFileHandle | null;
+  notebookVariant?: NotebookVariant;
 }
 
 export interface ImportOutcome {
@@ -114,7 +115,7 @@ export async function importPdfFile(
   input: ImportInput,
   existingBooks: BookRecord[],
 ): Promise<ImportOutcome> {
-  const { file, fileHandle } = input;
+  const { file, fileHandle, notebookVariant } = input;
   const buffer = await file.arrayBuffer();
   const contentHash = await computeFileSha256(buffer);
 
@@ -173,6 +174,7 @@ export async function importPdfFile(
       pageCount,
       coverDataUrl,
       coverPage,
+      ...(notebookVariant ? { notebookVariant } : {}),
       isFavorite: false,
       isPinned: false,
       collectionIds: [],

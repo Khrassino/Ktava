@@ -15,11 +15,8 @@ const tracked = new Set<TrackedNotebook>();
 const pointer = { x: -9999, y: -9999, active: false };
 let rafId: number | null = null;
 let listenersBound = false;
-
-function isSystemReducedMotion(): boolean {
-  if (typeof window === 'undefined' || !window.matchMedia) return false;
-  return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-}
+let proximitySuspended = false;
+let forcedOpenEl: HTMLElement | null = null;
 
 function writeOpenValue(entry: TrackedNotebook, value: number) {
   const clamped = Math.max(0, Math.min(1, value));
@@ -28,9 +25,16 @@ function writeOpenValue(entry: TrackedNotebook, value: number) {
 }
 
 function updateTargets() {
-  const reducedSys = isSystemReducedMotion();
   for (const entry of tracked) {
-    if (reducedSys || entry.intensity === 'desativada' || !pointer.active) {
+    if (entry.intensity === 'desativada') {
+      entry.target = 0;
+      continue;
+    }
+    if (forcedOpenEl && entry.el === forcedOpenEl) {
+      entry.target = entry.maxScale;
+      continue;
+    }
+    if (proximitySuspended || !pointer.active) {
       entry.target = 0;
       continue;
     }
@@ -89,6 +93,24 @@ function handlePointerCoords(x: number, y: number) {
   pointer.x = x;
   pointer.y = y;
   pointer.active = true;
+  if (proximitySuspended) return;
+  updateTargets();
+  scheduleTick();
+}
+
+export function setProximitySuspended(suspended: boolean) {
+  if (proximitySuspended === suspended) return;
+  proximitySuspended = suspended;
+  if (!suspended) {
+    forcedOpenEl = null;
+  }
+  updateTargets();
+  scheduleTick();
+}
+
+export function setForcedOpenElement(el: HTMLElement | null) {
+  if (forcedOpenEl === el) return;
+  forcedOpenEl = el;
   updateTargets();
   scheduleTick();
 }
@@ -161,8 +183,7 @@ export function useNotebookProximity(
     const el = ref.current;
     if (!el) return;
 
-    const disabled =
-      animationIntensity === 'desativada' || isSystemReducedMotion();
+    const disabled = animationIntensity === 'desativada';
 
     if (disabled) {
       el.style.setProperty('--nb-open', '0');

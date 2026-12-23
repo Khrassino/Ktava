@@ -173,12 +173,32 @@ export interface AppSettings {
   splitScreen?: SplitScreenSettings;
   lastBackupAt?: number | null;
   backupReminderDismissedAt?: number | null;
+  libraryShelfOrder?: string[];
+  collectionBookOrders?: Record<string, string[]>;
 }
+
+export type OrganizerKind = 'pasta' | 'caixa' | 'box';
+
+export type OrganizerPaletteId =
+  | 'kraft'
+  | 'ardosia'
+  | 'oliva'
+  | 'bordo'
+  | 'marinho'
+  | 'creme'
+  | 'terracota'
+  | 'carvao';
+
+export type OrganizerTexture = 'papel' | 'linho' | 'couro';
 
 export interface CollectionRecord {
   id: string;
   name: string;
   createdAt: number;
+  kind?: OrganizerKind;
+  palette?: OrganizerPaletteId;
+  texture?: OrganizerTexture;
+  labelCode?: string;
 }
 
 export interface BookReadingState {
@@ -197,12 +217,14 @@ export interface BookReadingState {
 }
 
 export type NotebookVariant =
+  | 'arredondada'
   | 'couro'
   | 'espiral'
   | 'elastico'
   | 'tecido'
-  | 'xadrez'
-  | 'ondas';
+  | 'pilha'
+  | 'folha'
+  | 'destacavel';
 
 export interface BookRecord {
   contentHash: string;

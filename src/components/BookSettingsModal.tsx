@@ -8,6 +8,8 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { NOTEBOOK_VARIANTS, type NotebookPalette } from '../core/notebookStyle';
+import { useCoverPalette } from '../hooks/useCoverPalette';
 import {
   destroyPdfDocument,
   openPdfDocument,
@@ -17,9 +19,149 @@ import { loadPdfBuffer } from '../storage/db';
 import type {
   BookRecord,
   CollectionRecord,
+  NotebookVariant,
   PageNumberOffsetRule,
 } from '../types/ktava';
+import { NotebookCover } from './NotebookCover';
 import { PageNumberRulesModal } from './PageNumberRulesModal';
+
+const VariantMiniSwatch: React.FC<{
+  variant: NotebookVariant;
+  palette: NotebookPalette;
+}> = ({ variant, palette }) => {
+  const radius =
+    variant === 'arredondada' || variant === 'pilha'
+      ? '7px'
+      : variant === 'folha'
+        ? '2px 5px 3px 2px'
+        : variant === 'destacavel'
+          ? '4px 4px 3px 3px'
+          : '2px 6px 6px 2px';
+
+  if (variant === 'pilha') {
+    return (
+      <span
+        aria-hidden="true"
+        className="relative block h-11 w-8 shrink-0"
+      >
+        <span
+          className="absolute inset-0 rounded-[5px] border border-stone-400/50 bg-[#E6DEC9] shadow-sm"
+          style={{ transform: 'translate(-3px, 2px) rotate(-6deg)' }}
+        />
+        <span
+          className="absolute inset-0 rounded-[5px] border border-stone-400/50 bg-[#F4EFE4] shadow-sm"
+          style={{ transform: 'translate(3px, 1px) rotate(5deg)' }}
+        />
+        <span
+          className="absolute inset-0 rounded-[5px] shadow-sm"
+          style={{
+            backgroundImage: `linear-gradient(155deg, ${palette.base} 0%, ${palette.spine} 100%)`,
+          }}
+        />
+      </span>
+    );
+  }
+
+  return (
+    <span
+      aria-hidden="true"
+      className="relative block h-11 w-8 shrink-0 overflow-hidden shadow-sm"
+      style={{
+        borderRadius: radius,
+        backgroundColor: palette.base,
+        backgroundImage: `linear-gradient(155deg, ${palette.base} 0%, ${palette.spine} 100%)`,
+      }}
+    >
+      {variant === 'couro' && (
+        <>
+          <span
+            className="absolute inset-y-0 left-0 w-[18%]"
+            style={{ backgroundColor: palette.spine }}
+          />
+          <span
+            className="absolute rounded-[2px]"
+            style={{
+              inset: '3px 3px 3px 6px',
+              border: `1px dashed ${palette.stitch}`,
+            }}
+          />
+        </>
+      )}
+
+      {variant === 'espiral' && (
+        <span className="absolute inset-y-1 left-0 flex flex-col justify-between">
+          {[0, 1, 2, 3, 4].map((i) => (
+            <span
+              key={i}
+              className="block h-[3px] w-[7px] rounded-full bg-zinc-200 shadow-sm"
+              style={{ marginLeft: '-2px' }}
+            />
+          ))}
+        </span>
+      )}
+
+      {variant === 'elastico' && (
+        <>
+          <span
+            className="absolute inset-x-0 bottom-[18%] h-[5px]"
+            style={{ backgroundColor: 'rgba(250, 248, 243, 0.9)' }}
+          />
+          <span
+            className="absolute inset-y-0 right-[12%] w-[3px]"
+            style={{ backgroundColor: palette.elasticColor }}
+          />
+        </>
+      )}
+
+      {variant === 'tecido' && (
+        <span
+          className="absolute inset-y-0 left-0 w-[26%]"
+          style={{
+            backgroundColor: palette.accentBand,
+            boxShadow: 'inset -1px 0 2px rgba(0,0,0,0.28)',
+          }}
+        />
+      )}
+
+      {variant === 'folha' && (
+        <>
+          <span className="absolute inset-y-1.5 left-[2.5px] flex flex-col justify-between">
+            {[0, 1, 2, 3, 4, 5].map((i) => (
+              <span
+                key={i}
+                className="block h-[2.5px] w-[2.5px] rounded-full bg-zinc-900/80 ring-1 ring-white/40"
+              />
+            ))}
+          </span>
+          <span
+            className="absolute right-0 bottom-0 h-[9px] w-[9px] bg-[#EFE8D8] shadow-sm"
+            style={{ clipPath: 'polygon(100% 0, 100% 100%, 0 100%)' }}
+          />
+        </>
+      )}
+
+      {variant === 'destacavel' && (
+        <>
+          <span
+            className="absolute inset-x-0 top-0 h-[10px]"
+            style={{
+              backgroundColor: palette.spine,
+              borderBottom: '1px dashed rgba(255,255,255,0.72)',
+              boxShadow: '0 1px 2px rgba(0,0,0,0.35)',
+            }}
+          />
+          <span
+            className="absolute inset-x-0 bottom-[-2px] h-[3px] rounded-b-[2px]"
+            style={{
+              backgroundColor: '#E9E2D2',
+              boxShadow: '0 2px 0 #5B5145',
+            }}
+          />
+        </>
+      )}
+    </span>
+  );
+};
 
 interface BookSettingsModalProps {
   book: BookRecord | null;
@@ -50,6 +192,9 @@ export const BookSettingsModal: React.FC<BookSettingsModalProps> = ({
     book?.coverDataUrl ?? null,
   );
   const [coverPage, setCoverPage] = useState<number>(book?.coverPage ?? 1);
+  const [notebookVariant, setNotebookVariant] = useState<NotebookVariant>(
+    book?.notebookVariant ?? 'arredondada',
+  );
   const [isRenderingCover, setIsRenderingCover] = useState(false);
   const [coverError, setCoverError] = useState<string | null>(null);
   const [confirmRemove, setConfirmRemove] = useState(false);
@@ -58,6 +203,7 @@ export const BookSettingsModal: React.FC<BookSettingsModalProps> = ({
   );
   const [showPageRulesModal, setShowPageRulesModal] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const livePalette = useCoverPalette(book?.contentHash ?? 'preview', coverDataUrl);
 
   if (!book) return null;
 
@@ -125,6 +271,8 @@ export const BookSettingsModal: React.FC<BookSettingsModalProps> = ({
       collectionIds: selectedCollections,
       coverDataUrl,
       coverPage,
+      notebookVariant:
+        notebookVariant === 'arredondada' ? undefined : notebookVariant,
       pageNumberRules,
     });
     onClose();
@@ -215,21 +363,20 @@ export const BookSettingsModal: React.FC<BookSettingsModalProps> = ({
             <span className="block text-xs font-medium" style={{ color: 'var(--kt-text-muted)' }}>
               Capa do livro
             </span>
-            <div className="flex flex-col gap-4 sm:flex-row sm:items-start">
+            <div className="flex flex-col gap-5 sm:flex-row sm:items-center">
               <div
-                className="h-36 w-28 shrink-0 overflow-hidden rounded-lg border"
-                style={{
-                  borderColor: 'var(--kt-border)',
-                  backgroundColor: 'var(--kt-surface-elevated)',
-                }}
+                data-testid="book-settings-live-preview"
+                className="w-[126px] shrink-0 self-center sm:self-auto"
               >
-                {coverDataUrl && (
-                  <img
-                    src={coverDataUrl}
-                    alt="Prévia da capa"
-                    className="h-full w-full object-cover"
-                  />
-                )}
+                <NotebookCover
+                  book={book}
+                  variantOverride={notebookVariant}
+                  coverDataUrlOverride={coverDataUrl}
+                  titleOverride={title}
+                  authorOverride={author}
+                  disableProximity
+                  size="sm"
+                />
               </div>
 
               <div className="flex-1 space-y-3">
@@ -291,6 +438,46 @@ export const BookSettingsModal: React.FC<BookSettingsModalProps> = ({
                   <p className="text-xs text-red-400">{coverError}</p>
                 )}
               </div>
+            </div>
+          </div>
+
+          <div
+            className="space-y-3 border-t pt-4"
+            style={{ borderColor: 'var(--kt-border)' }}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="block text-xs font-medium" style={{ color: 'var(--kt-text-muted)' }}>
+                Estilo da capa
+              </span>
+              <span className="text-[11px]" style={{ color: 'var(--kt-text-muted)' }}>
+                Cores adaptadas à 1ª página do PDF
+              </span>
+            </div>
+            <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+              {NOTEBOOK_VARIANTS.map((variant) => {
+                const active = notebookVariant === variant.id;
+                return (
+                  <button
+                    key={variant.id}
+                    type="button"
+                    data-testid={`notebook-variant-${variant.id}`}
+                    onClick={() => setNotebookVariant(variant.id)}
+                    aria-pressed={active}
+                    title={variant.description}
+                    data-surface-tint="true"
+                    className="kt-option flex flex-col items-center gap-2 rounded-xl border px-2 py-2.5 text-center text-xs font-medium"
+                    style={{
+                      borderColor: active ? 'var(--kt-accent)' : 'var(--kt-border)',
+                      backgroundColor: active
+                        ? 'var(--kt-surface-elevated)'
+                        : 'transparent',
+                    }}
+                  >
+                    <VariantMiniSwatch variant={variant.id} palette={livePalette} />
+                    <span className="truncate max-w-full">{variant.label}</span>
+                  </button>
+                );
+              })}
             </div>
           </div>
 

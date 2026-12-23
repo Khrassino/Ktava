@@ -318,6 +318,15 @@ export async function renameCollection(
 ): Promise<CollectionRecord | null> {
   const trimmed = newName.trim();
   if (!trimmed) return null;
+  return updateCollection(collectionId, { name: trimmed });
+}
+
+export async function updateCollection(
+  collectionId: string,
+  patch: Partial<
+    Pick<CollectionRecord, 'name' | 'kind' | 'palette' | 'texture' | 'labelCode'>
+  >,
+): Promise<CollectionRecord | null> {
   const db = await openDb();
   const tx = db.transaction('collections', 'readwrite');
   const store = tx.objectStore('collections');
@@ -325,7 +334,13 @@ export async function renameCollection(
     store.get(collectionId),
   );
   if (!existing) return null;
-  const updated: CollectionRecord = { ...existing, name: trimmed };
+  const nextName =
+    patch.name !== undefined ? patch.name.trim() || existing.name : existing.name;
+  const updated: CollectionRecord = {
+    ...existing,
+    ...patch,
+    name: nextName,
+  };
   store.put(updated);
   await txDone(tx);
   return updated;

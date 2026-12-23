@@ -1,15 +1,21 @@
 import React, { useEffect, useState } from 'react';
 import { BookOpen, MoreHorizontal, Star, X } from 'lucide-react';
 import { getBookProgressPercent } from '../core/homeSections';
-import { getNotebookEphemeraLevel } from '../core/notebookStyle';
+import { resolveInspectPreviewSpec } from '../core/inspectPreview';
+import {
+  getNotebookEphemeraLevel,
+  getNotebookVariantLabel,
+  pickNotebookVariant,
+} from '../core/notebookStyle';
 import { formatBytesPtBr } from '../core/storageStats';
+import { useInspectPagePreviews } from '../hooks/useInspectPagePreviews';
 import type {
   AnimationIntensity,
   BookAnnotationSummary,
   BookRecord,
   CollectionRecord,
 } from '../types/ktava';
-import { NotebookCover } from './NotebookCover';
+import { InspectBookPreview } from './InspectBookPreview';
 
 interface BookInspectModalProps {
   book: BookRecord | null;
@@ -42,33 +48,69 @@ export const BookInspectModal: React.FC<BookInspectModalProps> = ({
   onManageBook,
 }) => {
   const [tilt, setTilt] = useState({ rx: 0, ry: 0 });
+  const [leafIndex, setLeafIndex] = useState(0);
+  const [isDraggingLeaf, setIsDraggingLeaf] = useState(false);
+
+  const variant = book
+    ? pickNotebookVariant(book.contentHash, book.notebookVariant)
+    : 'arredondada';
+  const previewSpec = resolveInspectPreviewSpec(book?.pageCount ?? 0, variant);
+  // Pré-carrega até 4 páginas ao abrir o Inspecionar para que o arraste da capa revele a pág. 1 instantaneamente
+  const previewState = useInspectPagePreviews(
+    book,
+    Boolean(book) && previewSpec.canOpen,
+    previewSpec.maxPages,
+  );
+
+  useEffect(() => {
+    setLeafIndex(0);
+    setIsDraggingLeaf(false);
+    setTilt({ rx: 0, ry: 0 });
+  }, [book?.contentHash]);
 
   useEffect(() => {
     if (!book) return;
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape') {
+        if (leafIndex > 0) {
+          setLeafIndex(0);
+          return;
+        }
+        onClose();
+        return;
+      }
+      if (!previewSpec.canOpen) return;
+      if (e.key === 'ArrowRight' && leafIndex < previewSpec.maxPages) {
+        setLeafIndex((p) => Math.min(previewSpec.maxPages, p + 1));
+      } else if (e.key === 'ArrowLeft' && leafIndex > 0) {
+        setLeafIndex((p) => Math.max(0, p - 1));
+      }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [book, onClose]);
+  }, [book, onClose, previewSpec.canOpen, previewSpec.maxPages, leafIndex]);
 
   if (!book) return null;
 
   const progress = getBookProgressPercent(book);
   const totalAnnotations = annotationSummary?.totalCount ?? 0;
-  const level = getNotebookEphemeraLevel(totalAnnotations);
+  const level = getNotebookEphemeraLevel(
+    totalAnnotations,
+    annotationSummary?.annotatedPagesCount ?? 0,
+  );
   const bookCollections = collections
     .filter((c) => book.collectionIds.includes(c.id))
     .map((c) => c.name);
 
-  const allowTilt = animationIntensity !== 'desativada';
+  const allowTilt =
+    animationIntensity !== 'desativada' && leafIndex === 0 && !isDraggingLeaf;
 
   const handleStageMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
     if (!allowTilt) return;
     const rect = e.currentTarget.getBoundingClientRect();
     const nx = (e.clientX - rect.left) / rect.width - 0.5;
     const ny = (e.clientY - rect.top) / rect.height - 0.5;
-    const amp = animationIntensity === 'reduzida' ? 2.5 : 6;
+    const amp = animationIntensity === 'reduzida' ? 2 : 5;
     setTilt({ rx: -ny * amp, ry: nx * amp });
   };
 
@@ -78,6 +120,10 @@ export const BookInspectModal: React.FC<BookInspectModalProps> = ({
     {
       label: 'Autor',
       value: book.author || 'Não informado',
+    },
+    {
+      label: 'Acabamento',
+      value: getNotebookVariantLabel(variant),
     },
     {
       label: 'Páginas',
@@ -91,8 +137,11 @@ export const BookInspectModal: React.FC<BookInspectModalProps> = ({
           : 'Nenhuma anotação ainda',
     },
     {
-      label: 'Coleções',
-      value: bookCollections.length > 0 ? bookCollections.join(', ') : 'Sem coleção',
+      label: 'Organizadores',
+      value:
+        bookCollections.length > 0
+          ? bookCollections.join(', ')
+          : 'Sem organizador',
     },
     {
       label: 'Última leitura',
@@ -145,29 +194,63 @@ export const BookInspectModal: React.FC<BookInspectModalProps> = ({
           <X size={16} strokeWidth={1.75} />
         </button>
 
-        {/* Palco do caderno ampliado com inclinação suave */}
-        <div
-          className="flex items-center justify-center py-8 sm:py-10"
-          onMouseMove={handleStageMouseMove}
-          onMouseLeave={resetTilt}
-          style={{ perspective: '1200px' }}
-        >
+        {/* Palco do caderno ampliado: sem abertura por proximidade, abre ao clicar para folhear */}
+        <div className="flex flex-col items-center justify-center gap-3.5 py-4 sm:py-6">
           <div
-            className="w-[240px] sm:w-[296px] lg:w-[330px]"
-            style={{
-              transform: `rotateX(${tilt.rx}deg) rotateY(${tilt.ry}deg)`,
-              transition: allowTilt
-                ? 'transform 220ms cubic-bezier(0.22, 1, 0.36, 1)'
-                : 'none',
-              transformStyle: 'preserve-3d',
-            }}
+            onMouseMove={handleStageMouseMove}
+            onMouseLeave={resetTilt}
+            style={{ perspective: '1200px' }}
           >
-            <NotebookCover
-              book={book}
-              annotationSummary={annotationSummary}
-              size="lg"
-            />
+            <div
+              style={{
+                transform: allowTilt
+                  ? `rotateX(${tilt.rx}deg) rotateY(${tilt.ry}deg)`
+                  : 'rotateX(0deg) rotateY(0deg)',
+                transition:
+                  animationIntensity === 'desativada'
+                    ? 'none'
+                    : 'transform 220ms cubic-bezier(0.22, 1, 0.36, 1)',
+                transformStyle: 'preserve-3d',
+              }}
+            >
+              <InspectBookPreview
+                book={book}
+                variant={variant}
+                spec={previewSpec}
+                previewState={previewState}
+                annotationSummary={annotationSummary}
+                animationIntensity={animationIntensity}
+                leafIndex={
+                  previewSpec.canOpen
+                    ? Math.min(previewSpec.maxPages, Math.max(0, leafIndex))
+                    : 0
+                }
+                onChangeLeafIndex={(nextIndex) => {
+                  setTilt({ rx: 0, ry: 0 });
+                  setLeafIndex(nextIndex);
+                }}
+                onDragStateChange={(dragging) => {
+                  setIsDraggingLeaf(dragging);
+                  if (dragging) setTilt({ rx: 0, ry: 0 });
+                }}
+              />
+            </div>
           </div>
+
+          <p
+            data-testid="inspect-preview-hint"
+            aria-hidden={leafIndex > 0}
+            className={`h-4 text-center text-[11px] leading-4 transition-opacity duration-200 ${
+              leafIndex === 0 ? 'opacity-100' : 'pointer-events-none opacity-0'
+            }`}
+            style={{ color: 'var(--kt-text-muted)' }}
+          >
+            {previewSpec.canOpen
+              ? 'Clique ou arraste para folhear'
+              : previewSpec.maxPages === 1
+                ? '1 página'
+                : 'Prévia indisponível'}
+          </p>
         </div>
 
         {/* Painel lateral de detalhes do livro */}
