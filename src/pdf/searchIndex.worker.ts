@@ -74,6 +74,7 @@ async function runIndexJob(params: {
 }) {
   const { jobId, contentHash, buffer, missingPages } = params;
   let pdf: PDFDocumentProxy | null = null;
+  let loadingTask: ReturnType<typeof pdfjsLib.getDocument> | null = null;
   let batch: SearchIndexPageRecord[] = [];
   const BATCH_SIZE = 6;
 
@@ -87,7 +88,7 @@ async function runIndexJob(params: {
       ? new URL('/pdfjs/standard_fonts/', origin).href
       : '/pdfjs/standard_fonts/';
 
-    const loadingTask = pdfjsLib.getDocument({
+    loadingTask = pdfjsLib.getDocument({
       data: new Uint8Array(buffer),
       cMapUrl,
       cMapPacked: true,
@@ -170,21 +171,18 @@ async function runIndexJob(params: {
       } satisfies SearchWorkerResponse);
     }
   } finally {
-    if (pdf) {
+    if (loadingTask) {
       try {
-        await pdf.cleanup();
+        await loadingTask.destroy();
       } catch {
-        // Ignora
-      }
-      try {
-        const maybeDestroy = (
-          pdf as unknown as { destroy?: () => Promise<void> }
-        ).destroy;
-        if (typeof maybeDestroy === 'function') {
-          await maybeDestroy.call(pdf);
+        // Se a tarefa já falhou ou foi encerrada, tenta liberar o proxy.
+        if (pdf) {
+          try {
+            await pdf.cleanup();
+          } catch {
+            // Ignora
+          }
         }
-      } catch {
-        // Ignora
       }
     }
   }
