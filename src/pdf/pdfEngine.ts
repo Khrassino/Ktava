@@ -15,6 +15,12 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = '/pdfjs/pdf.worker.min.mjs';
 
 export type PdfDocument = PDFDocumentProxy;
 
+// Mantém a tarefa de carregamento associada ao proxy para encerrar também o worker.
+const pdfLoadingTasks = new WeakMap<
+  PDFDocumentProxy,
+  ReturnType<typeof pdfjsLib.getDocument>
+>();
+
 export async function openPdfDocument(
   buffer: ArrayBuffer,
   signal?: AbortSignal,
@@ -40,25 +46,30 @@ export async function openPdfDocument(
   }
   signal?.addEventListener('abort', onAbort, { once: true });
   try {
-    return await loadingTask.promise;
+    const pdf = await loadingTask.promise;
+    pdfLoadingTasks.set(pdf, loadingTask);
+    return pdf;
   } finally {
     signal?.removeEventListener('abort', onAbort);
   }
 }
 
 export async function destroyPdfDocument(pdf: PDFDocumentProxy): Promise<void> {
+  const loadingTask = pdfLoadingTasks.get(pdf);
+  if (loadingTask) {
+    pdfLoadingTasks.delete(pdf);
+    try {
+      await loadingTask.destroy();
+      return;
+    } catch {
+      // Tenta ao menos liberar os recursos do documento se o encerramento falhar.
+    }
+  }
+
   try {
     await pdf.cleanup();
   } catch {
-    // Limpeza opcional
-  }
-  try {
-    const maybeDestroy = (pdf as unknown as { destroy?: () => Promise<void> }).destroy;
-    if (typeof maybeDestroy === 'function') {
-      await maybeDestroy.call(pdf);
-    }
-  } catch {
-    // Documento já encerrado
+    // Documento já encerrado ou limpeza indisponível
   }
 }
 
