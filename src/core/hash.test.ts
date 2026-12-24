@@ -4,6 +4,7 @@ import {
   cleanBookTitleFromFileName,
   computeFileSha256,
   isPixelDataBlank,
+  matchesFileSha256,
 } from './hash';
 
 test('computeFileSha256 generates identical hashes for identical bytes regardless of filename', async () => {
@@ -33,4 +34,14 @@ test('cleanBookTitleFromFileName formats file names cleanly', () => {
     cleanBookTitleFromFileName('Dicionario_Biblico_Edicao_2.pdf'),
     'Dicionario Biblico Edicao 2',
   );
+});
+
+
+test('matchesFileSha256 rejects bytes that no longer match the stored PDF identity', async () => {
+  const original = new TextEncoder().encode('%PDF-1.4 original').buffer;
+  const changed = new TextEncoder().encode('%PDF-1.4 modified').buffer;
+  const expectedHash = await computeFileSha256(original);
+
+  assert.equal(await matchesFileSha256(original, expectedHash), true);
+  assert.equal(await matchesFileSha256(changed, expectedHash), false);
 });
