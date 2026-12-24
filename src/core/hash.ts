@@ -1,14 +1,8 @@
 /**
- * Calcula o hash SHA-256 do conteúdo do arquivo PDF para identificá-lo
- * independentemente do nome do arquivo no sistema.
+ * Hash determinístico legado, mantido para reconhecer livros importados em
+ * contextos nos quais crypto.subtle não estava disponível.
  */
-export async function computeFileSha256(buffer: ArrayBuffer): Promise<string> {
-  if (typeof crypto !== 'undefined' && crypto.subtle) {
-    const digest = await crypto.subtle.digest('SHA-256', buffer);
-    const bytes = new Uint8Array(digest);
-    return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
-  }
-  // Fallback determinístico caso crypto.subtle não esteja disponível em contexto inseguro
+function computeFallbackFileHash(buffer: ArrayBuffer): string {
   const bytes = new Uint8Array(buffer);
   let h1 = 0x811c9dc5;
   let h2 = 0x9e3779b9;
@@ -20,6 +14,32 @@ export async function computeFileSha256(buffer: ArrayBuffer): Promise<string> {
     h2 = Math.imul(h2, 0x85ebca6b);
   }
   return `fb-${bytes.length.toString(16)}-${(h1 >>> 0).toString(16)}-${(h2 >>> 0).toString(16)}`;
+}
+
+/**
+ * Calcula o hash SHA-256 do conteúdo do arquivo PDF para identificá-lo
+ * independentemente do nome do arquivo no sistema.
+ */
+export async function computeFileSha256(buffer: ArrayBuffer): Promise<string> {
+  if (typeof crypto !== 'undefined' && crypto.subtle) {
+    const digest = await crypto.subtle.digest('SHA-256', buffer);
+    const bytes = new Uint8Array(digest);
+    return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  }
+  return computeFallbackFileHash(buffer);
+}
+
+/**
+ * Confirma que os bytes ainda correspondem à identidade usada para indexar o PDF.
+ */
+export async function matchesFileSha256(
+  buffer: ArrayBuffer,
+  expectedHash: string,
+): Promise<boolean> {
+  const actualHash = expectedHash.startsWith('fb-')
+    ? computeFallbackFileHash(buffer)
+    : await computeFileSha256(buffer);
+  return actualHash === expectedHash;
 }
 
 /**
