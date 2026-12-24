@@ -172,6 +172,8 @@ export interface AppSettings {
   penAndMargin: PenAndMarginSettings;
   splitScreen?: SplitScreenSettings;
   lastBackupAt?: number | null;
+  lastPartialBackupAt?: number | null;
+  lastBackupSaveMethod?: 'picker' | 'download' | null;
   backupReminderDismissedAt?: number | null;
   libraryShelfOrder?: string[];
   collectionBookOrders?: Record<string, string[]>;

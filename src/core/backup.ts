@@ -1,4 +1,17 @@
 import JSZip from 'jszip';
+import {
+  PDF_INTEGRITY_MISMATCH_MESSAGE,
+  verifyPdfContentHash,
+} from './hash';
+import {
+  createDefaultAppSettings,
+  createDefaultPenAndMarginSettings,
+} from './homeSections';
+import {
+  PDF_CRYPTO_UNAVAILABLE_MESSAGE,
+  PDF_MISSING_MESSAGE,
+  PDF_PERMISSION_REQUIRED_MESSAGE,
+} from './pdfIntegrity';
 import type {
   AppSettings,
   AssetRecord,
@@ -6,9 +19,40 @@ import type {
   CollectionRecord,
   LinkRecord,
   PageAnnotationRecord,
+  PdfStorageMode,
 } from '../types/ktava';
 
 export const BACKUP_FORMAT_VERSION = 'ktava-backup-v1';
+
+export type BackupSkippedPdfReason =
+  | 'integrity-mismatch'
+  | 'permission-required'
+  | 'missing'
+  | 'crypto-unavailable'
+  | 'error';
+
+export interface BackupSkippedPdfEntry {
+  contentHash: string;
+  title: string;
+  fileName: string;
+  reason: BackupSkippedPdfReason;
+  message: string;
+}
+
+export interface BackupPdfLookupResult {
+  buffer: ArrayBuffer | null;
+  reason?: 'ok' | BackupSkippedPdfReason;
+  error?: string;
+  usedFallbackSource?: boolean;
+}
+
+export const LARGE_BACKUP_WARNING_BYTES = 250 * 1024 * 1024;
+
+export interface BackupSkippedAssetEntry {
+  id: string;
+  mimeType: string;
+  message: string;
+}
 
 export interface BackupManifest {
   format: typeof BACKUP_FORMAT_VERSION;
@@ -22,6 +66,9 @@ export interface BackupManifest {
     assets: number;
     pdfs: number;
   };
+  skippedPdfs?: BackupSkippedPdfEntry[];
+  skippedAssets?: BackupSkippedAssetEntry[];
+  integrityChecksums?: Record<string, string>;
 }
 
 export interface SerializedAssetMeta {
@@ -33,6 +80,28 @@ export interface SerializedAssetMeta {
   entryPath: string;
 }
 
+export interface BackupMissingPdfEntry {
+  contentHash: string;
+  title: string;
+  fileName: string;
+}
+
+export interface BackupMissingAssetEntry {
+  id: string;
+  entryPath: string;
+}
+
+export interface BackupArchiveValidation {
+  warnings: string[];
+  invalidPdfs: BackupSkippedPdfEntry[];
+  missingPdfs: BackupMissingPdfEntry[];
+  missingAssets: BackupMissingAssetEntry[];
+  corruptAssets: BackupMissingAssetEntry[];
+  skippedInManifest: BackupSkippedPdfEntry[];
+  skippedAssetsInManifest: BackupSkippedAssetEntry[];
+  hasIssues: boolean;
+}
+
 export interface BackupArchivePayload {
   manifest: BackupManifest;
   settings: AppSettings | null;
@@ -42,6 +111,7 @@ export interface BackupArchivePayload {
   links: LinkRecord[];
   assets: Array<AssetRecord>;
   pdfBuffersByHash: Record<string, ArrayBuffer>;
+  validation: BackupArchiveValidation;
 }
 
 export interface BookRestoreConflictInfo {
@@ -53,12 +123,16 @@ export interface BookRestoreConflictInfo {
   backupLinksCount: number;
   existingLinksCount: number;
   hasPdfInBackup: boolean;
+  hasInvalidPdfInBackup: boolean;
 }
 
 export interface BackupInspectionReport {
   manifest: BackupManifest;
   booksNew: BookRecord[];
   booksConflict: BookRestoreConflictInfo[];
+  newBooksWithPdfCount: number;
+  newBooksWithoutPdfCount: number;
+  missingLocalPdfsRecoverableCount: number;
   collectionsNew: CollectionRecord[];
   collectionsConflict: CollectionRecord[];
   newAnnotationPagesCount: number;
@@ -70,6 +144,41 @@ export interface BackupInspectionReport {
   hasSettingsInBackup: boolean;
   pdfsIncludedCount: number;
   hasAnyConflict: boolean;
+  validation: BackupArchiveValidation;
+}
+
+export interface BackupExportPreviewInput {
+  booksCount: number;
+  collectionsCount: number;
+  annotatedPagesCount: number;
+  linksCount: number;
+  assetsCount: number;
+  pdfsReadyCount: number;
+  pdfsNeedingPermissionCount: number;
+  pdfsMissingCount: number;
+  pdfBytesTotal: number;
+  assetBytesTotal: number;
+  metadataBytesEstimate: number;
+  includePdfs: boolean;
+}
+
+export interface BackupExportPreview extends BackupExportPreviewInput {
+  estimatedZipBytes: number;
+  isLargeBackup: boolean;
+}
+
+export function computeBackupExportPreview(
+  input: BackupExportPreviewInput,
+): BackupExportPreview {
+  const estimatedZipBytes =
+    Math.max(0, input.metadataBytesEstimate) +
+    Math.max(0, input.assetBytesTotal) +
+    (input.includePdfs ? Math.max(0, input.pdfBytesTotal) : 0);
+  return {
+    ...input,
+    estimatedZipBytes,
+    isLargeBackup: estimatedZipBytes >= LARGE_BACKUP_WARNING_BYTES,
+  };
 }
 
 export type RestoreConflictStrategy = 'keep-existing' | 'replace-existing';
@@ -85,13 +194,55 @@ export interface RestoreExecutionPlan {
   summary: {
     addedBooks: number;
     updatedBooks: number;
+    updatedCollections: number;
     addedAnnotations: number;
     updatedAnnotations: number;
     addedLinks: number;
     updatedLinks: number;
+    skippedConflictLinks: number;
     addedAssets: number;
+    updatedAssets: number;
     restoredPdfs: number;
   };
+}
+
+function defaultBackupSkipMessage(reason: BackupSkippedPdfReason): string {
+  switch (reason) {
+    case 'integrity-mismatch':
+      return PDF_INTEGRITY_MISMATCH_MESSAGE;
+    case 'permission-required':
+      return PDF_PERMISSION_REQUIRED_MESSAGE;
+    case 'crypto-unavailable':
+      return PDF_CRYPTO_UNAVAILABLE_MESSAGE;
+    case 'missing':
+      return PDF_MISSING_MESSAGE;
+    default:
+      return 'Não foi possível ler o arquivo PDF para inclusão no backup.';
+  }
+}
+
+async function computeSha256HexOrNull(
+  input: ArrayBuffer | Uint8Array,
+): Promise<string | null> {
+  if (typeof crypto === 'undefined' || !crypto.subtle) {
+    return null;
+  }
+  const view =
+    input instanceof Uint8Array
+      ? input
+      : new Uint8Array(input);
+  const copy = new Uint8Array(view.byteLength);
+  copy.set(view);
+  const digest = await crypto.subtle.digest('SHA-256', copy.buffer);
+  return Array.from(new Uint8Array(digest), (b) =>
+    b.toString(16).padStart(2, '0'),
+  ).join('');
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw new DOMException('Exportação de backup cancelada pelo usuário.', 'AbortError');
+  }
 }
 
 export async function buildBackupZipBlob(params: {
@@ -102,9 +253,17 @@ export async function buildBackupZipBlob(params: {
   links: LinkRecord[];
   assets: AssetRecord[];
   includePdfs: boolean;
+  signal?: AbortSignal;
   readPdfBuffer?: (book: BookRecord) => Promise<ArrayBuffer | null>;
+  readPdfWithStatus?: (book: BookRecord) => Promise<BackupPdfLookupResult>;
   onProgress?: (label: string, current: number, total: number) => void;
-}): Promise<{ blob: Blob; manifest: BackupManifest }> {
+}): Promise<{
+  blob: Blob;
+  manifest: BackupManifest;
+  skippedPdfs: BackupSkippedPdfEntry[];
+  skippedAssets: BackupSkippedAssetEntry[];
+  usedFallbackCount: number;
+}> {
   const {
     settings,
     collections,
@@ -113,9 +272,13 @@ export async function buildBackupZipBlob(params: {
     links,
     assets,
     includePdfs,
+    signal,
     readPdfBuffer,
+    readPdfWithStatus,
     onProgress,
   } = params;
+
+  throwIfAborted(signal);
 
   const zip = new JSZip();
   const totalSteps =
@@ -124,44 +287,156 @@ export async function buildBackupZipBlob(params: {
 
   onProgress?.('Empacotando metadados...', ++step, totalSteps);
 
+  const integrityChecksums: Record<string, string> = {};
   const assetMetas: SerializedAssetMeta[] = [];
+  const skippedAssets: BackupSkippedAssetEntry[] = [];
+
   for (const asset of assets) {
+    throwIfAborted(signal);
     const ext = asset.mimeType.includes('jpeg')
       ? 'jpg'
       : asset.mimeType.includes('webp')
         ? 'webp'
         : 'png';
     const entryPath = `assets/${asset.id}.${ext}`;
-    assetMetas.push({
-      id: asset.id,
-      mimeType: asset.mimeType,
-      width: asset.width,
-      height: asset.height,
-      createdAt: asset.createdAt,
-      entryPath,
-    });
-    const bytes = await asset.blob.arrayBuffer();
-    zip.file(entryPath, bytes);
+    try {
+      const bytes = await asset.blob.arrayBuffer();
+      if (bytes.byteLength === 0) {
+        skippedAssets.push({
+          id: asset.id,
+          mimeType: asset.mimeType,
+          message: 'Arquivo de imagem/recorte vazio (0 bytes).',
+        });
+        onProgress?.('Empacotando imagens e recortes...', ++step, totalSteps);
+        continue;
+      }
+      assetMetas.push({
+        id: asset.id,
+        mimeType: asset.mimeType,
+        width: asset.width,
+        height: asset.height,
+        createdAt: asset.createdAt,
+        entryPath,
+      });
+      // Imagens já são comprimidas: STORE reduz CPU e pico de RAM
+      zip.file(entryPath, bytes, { compression: 'STORE' });
+      const checksum = await computeSha256HexOrNull(bytes);
+      if (checksum) {
+        integrityChecksums[entryPath] = checksum;
+      }
+    } catch (err) {
+      skippedAssets.push({
+        id: asset.id,
+        mimeType: asset.mimeType,
+        message:
+          err instanceof Error
+            ? err.message
+            : 'Falha ao ler os bytes da imagem/recorte.',
+      });
+    }
     onProgress?.('Empacotando imagens e recortes...', ++step, totalSteps);
   }
 
   let pdfCount = 0;
-  if (includePdfs && readPdfBuffer) {
+  let usedFallbackCount = 0;
+  const skippedPdfs: BackupSkippedPdfEntry[] = [];
+
+  if (includePdfs && (readPdfWithStatus || readPdfBuffer)) {
     for (const book of books) {
+      throwIfAborted(signal);
       onProgress?.(`Empacotando PDF: ${book.title}`, ++step, totalSteps);
       try {
-        const buf = await readPdfBuffer(book);
-        if (buf && buf.byteLength > 0) {
-          zip.file(`pdfs/${book.contentHash}.pdf`, buf);
-          pdfCount++;
+        const lookup: BackupPdfLookupResult = readPdfWithStatus
+          ? await readPdfWithStatus(book)
+          : {
+              buffer: await readPdfBuffer!(book),
+            };
+
+        throwIfAborted(signal);
+
+        if (!lookup.buffer || lookup.buffer.byteLength === 0) {
+          const reason: BackupSkippedPdfReason =
+            lookup.reason && lookup.reason !== 'ok' ? lookup.reason : 'missing';
+          skippedPdfs.push({
+            contentHash: book.contentHash,
+            title: book.title,
+            fileName: book.fileName,
+            reason,
+            message: lookup.error ?? defaultBackupSkipMessage(reason),
+          });
+          continue;
         }
-      } catch {
-        // Ignora arquivo sem permissão no disco mantendo os metadados e anotações
+
+        // Defesa em profundidade: mesmo se o caller fornecer um leitor simples,
+        // nenhum PDF é incluído no backup sem corresponder ao contentHash.
+        const verification = await verifyPdfContentHash(
+          lookup.buffer,
+          book.contentHash,
+        );
+        if (!verification.ok) {
+          const reason: BackupSkippedPdfReason =
+            verification.status === 'crypto-unavailable'
+              ? 'crypto-unavailable'
+              : 'integrity-mismatch';
+          skippedPdfs.push({
+            contentHash: book.contentHash,
+            title: book.title,
+            fileName: book.fileName,
+            reason,
+            message: defaultBackupSkipMessage(reason),
+          });
+          continue;
+        }
+
+        // PDFs já possuem compressão interna: STORE acelera bastante e reduz uso de RAM
+        zip.file(`pdfs/${book.contentHash}.pdf`, lookup.buffer, {
+          compression: 'STORE',
+        });
+        pdfCount++;
+        if (lookup.usedFallbackSource) {
+          usedFallbackCount++;
+        }
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          throw err;
+        }
+        skippedPdfs.push({
+          contentHash: book.contentHash,
+          title: book.title,
+          fileName: book.fileName,
+          reason: 'error',
+          message:
+            err instanceof Error
+              ? err.message
+              : defaultBackupSkipMessage('error'),
+        });
       }
     }
   }
 
+  throwIfAborted(signal);
   onProgress?.('Gravando anotações e ligações...', ++step, totalSteps);
+
+  const jsonEntries: Array<[string, string]> = [
+    ['data/settings.json', JSON.stringify(settings, null, 2)],
+    ['data/collections.json', JSON.stringify(collections, null, 2)],
+    ['data/books.json', JSON.stringify(books, null, 2)],
+    ['data/pageAnnotations.json', JSON.stringify(pageAnnotations, null, 2)],
+    ['data/links.json', JSON.stringify(links, null, 2)],
+    ['data/assets.json', JSON.stringify(assetMetas, null, 2)],
+  ];
+
+  const encoder = new TextEncoder();
+  for (const [path, jsonText] of jsonEntries) {
+    zip.file(path, jsonText, {
+      compression: 'DEFLATE',
+      compressionOptions: { level: 6 },
+    });
+    const checksum = await computeSha256HexOrNull(encoder.encode(jsonText));
+    if (checksum) {
+      integrityChecksums[path] = checksum;
+    }
+  }
 
   const manifest: BackupManifest = {
     format: BACKUP_FORMAT_VERSION,
@@ -175,81 +450,542 @@ export async function buildBackupZipBlob(params: {
       assets: assetMetas.length,
       pdfs: pdfCount,
     },
+    ...(skippedPdfs.length > 0 ? { skippedPdfs } : {}),
+    ...(skippedAssets.length > 0 ? { skippedAssets } : {}),
+    ...(Object.keys(integrityChecksums).length > 0
+      ? { integrityChecksums }
+      : {}),
   };
 
-  zip.file('manifest.json', JSON.stringify(manifest, null, 2));
-  zip.file('data/settings.json', JSON.stringify(settings, null, 2));
-  zip.file('data/collections.json', JSON.stringify(collections, null, 2));
-  zip.file('data/books.json', JSON.stringify(books, null, 2));
-  zip.file('data/pageAnnotations.json', JSON.stringify(pageAnnotations, null, 2));
-  zip.file('data/links.json', JSON.stringify(links, null, 2));
-  zip.file('data/assets.json', JSON.stringify(assetMetas, null, 2));
-
-  onProgress?.('Compactando arquivo zip...', ++step, totalSteps);
-  const blob = await zip.generateAsync({
-    type: 'blob',
+  zip.file('manifest.json', JSON.stringify(manifest, null, 2), {
     compression: 'DEFLATE',
     compressionOptions: { level: 6 },
   });
 
-  return { blob, manifest };
+  throwIfAborted(signal);
+  onProgress?.('Compactando arquivo zip...', ++step, totalSteps);
+  const blob = await zip.generateAsync({
+    type: 'blob',
+  });
+  throwIfAborted(signal);
+
+  return { blob, manifest, skippedPdfs, skippedAssets, usedFallbackCount };
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isSafeIdentifier(value: unknown): value is string {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  if (!trimmed) return false;
+  if (trimmed.includes('/') || trimmed.includes('\\') || trimmed.includes('..')) {
+    return false;
+  }
+  return true;
+}
+
+function isSafeZipEntryPath(value: unknown): value is string {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.startsWith('/') || trimmed.includes('\\') || trimmed.includes('..')) {
+    return false;
+  }
+  return true;
+}
+
+function mapVerificationFailureToReason(
+  status: string,
+): BackupSkippedPdfReason {
+  if (status === 'crypto-unavailable') return 'crypto-unavailable';
+  if (status === 'empty') return 'missing';
+  return 'integrity-mismatch';
+}
+
+function describePdfValidationFailure(status: string): string {
+  switch (status) {
+    case 'crypto-unavailable':
+      return PDF_CRYPTO_UNAVAILABLE_MESSAGE;
+    case 'empty':
+      return 'O arquivo PDF dentro do backup está vazio (0 bytes).';
+    case 'unrecognized-format':
+      return 'Identificador de conteúdo (contentHash) inválido para verificar o PDF.';
+    default:
+      return 'O conteúdo do PDF dentro do backup não corresponde ao hash esperado (arquivo corrompido ou alterado).';
+  }
+}
+
+function assertValidManifest(raw: unknown): BackupManifest {
+  if (!isPlainObject(raw)) {
+    throw new Error('Arquivo inválido: manifesto do backup (manifest.json) malformado.');
+  }
+  if (raw.format !== BACKUP_FORMAT_VERSION) {
+    throw new Error('Versão de backup não reconhecida pelo Ktava.');
+  }
+  if (typeof raw.createdAt !== 'number' || !Number.isFinite(raw.createdAt)) {
+    throw new Error('Arquivo inválido: data de criação ausente ou inválida no manifest.json.');
+  }
+  if (typeof raw.includesPdfs !== 'boolean') {
+    throw new Error('Arquivo inválido: campo includesPdfs inválido no manifest.json.');
+  }
+  if (!isPlainObject(raw.counts)) {
+    throw new Error('Arquivo inválido: contagens ausentes no manifest.json.');
+  }
+  const countKeys = [
+    'books',
+    'collections',
+    'pageAnnotations',
+    'links',
+    'assets',
+    'pdfs',
+  ] as const;
+  for (const key of countKeys) {
+    const v = raw.counts[key];
+    if (typeof v !== 'number' || !Number.isInteger(v) || v < 0) {
+      throw new Error(
+        `Arquivo inválido: contagem "${key}" inválida no manifest.json.`,
+      );
+    }
+  }
+  if (raw.skippedPdfs !== undefined && !Array.isArray(raw.skippedPdfs)) {
+    throw new Error('Arquivo inválido: campo skippedPdfs inválido no manifest.json.');
+  }
+  return raw as unknown as BackupManifest;
 }
 
 export async function parseBackupZipArchive(
   bytes: ArrayBuffer | Uint8Array,
 ): Promise<BackupArchivePayload> {
-  const zip = await JSZip.loadAsync(bytes);
+  let zip: JSZip;
+  try {
+    zip = await JSZip.loadAsync(bytes);
+  } catch {
+    throw new Error(
+      'Arquivo inválido ou corrompido: não foi possível abrir o arquivo .zip.',
+    );
+  }
+
   const manifestFile = zip.file('manifest.json');
   if (!manifestFile) {
     throw new Error('Arquivo inválido: manifesto do backup (manifest.json) ausente.');
   }
-  const manifest = JSON.parse(await manifestFile.async('string')) as BackupManifest;
-  if (!manifest || manifest.format !== BACKUP_FORMAT_VERSION) {
-    throw new Error('Versão de backup não reconhecida pelo Ktava.');
-  }
 
-  const readJson = async <T>(path: string, fallback: T): Promise<T> => {
+  let rawManifest: unknown;
+  try {
+    rawManifest = JSON.parse(await manifestFile.async('string'));
+  } catch {
+    throw new Error(
+      'Arquivo de backup corrompido: falha ao interpretar manifest.json.',
+    );
+  }
+  const manifest = assertValidManifest(rawManifest);
+
+  const warnings: string[] = [];
+  const invalidPdfs: BackupSkippedPdfEntry[] = [];
+  const missingPdfs: BackupMissingPdfEntry[] = [];
+  const missingAssets: BackupMissingAssetEntry[] = [];
+
+  const readJson = async <T>(
+    path: string,
+    fallback: T,
+    opts?: { warnIfMissing?: boolean },
+  ): Promise<T> => {
     const f = zip.file(path);
-    if (!f) return fallback;
-    return JSON.parse(await f.async('string')) as T;
+    if (!f) {
+      if (opts?.warnIfMissing) {
+        warnings.push(`Arquivo ausente no backup: ${path}.`);
+      }
+      return fallback;
+    }
+    try {
+      return JSON.parse(await f.async('string')) as T;
+    } catch {
+      throw new Error(
+        `Arquivo de backup corrompido: falha ao interpretar ${path}.`,
+      );
+    }
   };
 
-  const settings = await readJson<AppSettings | null>('data/settings.json', null);
-  const collections = await readJson<CollectionRecord[]>('data/collections.json', []);
-  const books = await readJson<BookRecord[]>('data/books.json', []);
-  const pageAnnotations = await readJson<PageAnnotationRecord[]>(
-    'data/pageAnnotations.json',
-    [],
-  );
-  const links = await readJson<LinkRecord[]>('data/links.json', []);
-  const assetMetas = await readJson<SerializedAssetMeta[]>('data/assets.json', []);
+  const rawSettings = await readJson<unknown>('data/settings.json', null, {
+    warnIfMissing: true,
+  });
+  if (rawSettings !== null && !isPlainObject(rawSettings)) {
+    throw new Error('Arquivo inválido: data/settings.json deve ser um objeto JSON.');
+  }
+  const settings = rawSettings as AppSettings | null;
 
+  const rawCollections = await readJson<unknown>('data/collections.json', [], {
+    warnIfMissing: true,
+  });
+  if (!Array.isArray(rawCollections)) {
+    throw new Error('Arquivo inválido: data/collections.json deve ser uma lista.');
+  }
+  const collections: CollectionRecord[] = [];
+  const seenColIds = new Set<string>();
+  for (let i = 0; i < rawCollections.length; i++) {
+    const item = rawCollections[i];
+    if (!isPlainObject(item) || !isSafeIdentifier(item.id) || typeof item.name !== 'string') {
+      throw new Error(
+        `Arquivo inválido: organizador malformado em data/collections.json (item ${i + 1}).`,
+      );
+    }
+    if (seenColIds.has(item.id)) {
+      warnings.push(`Organizador duplicado ignorado no backup: "${item.name}".`);
+      continue;
+    }
+    seenColIds.add(item.id);
+    collections.push(item as unknown as CollectionRecord);
+  }
+
+  const rawBooks = await readJson<unknown>('data/books.json', [], {
+    warnIfMissing: true,
+  });
+  if (!Array.isArray(rawBooks)) {
+    throw new Error('Arquivo inválido: data/books.json deve ser uma lista.');
+  }
+  const books: BookRecord[] = [];
+  const seenBookHashes = new Set<string>();
+  for (let i = 0; i < rawBooks.length; i++) {
+    const item = rawBooks[i];
+    if (
+      !isPlainObject(item) ||
+      !isSafeIdentifier(item.contentHash) ||
+      typeof item.title !== 'string'
+    ) {
+      throw new Error(
+        `Arquivo inválido: livro malformado em data/books.json (item ${i + 1}).`,
+      );
+    }
+    if (seenBookHashes.has(item.contentHash)) {
+      warnings.push(`Livro duplicado ignorado no backup: "${item.title}".`);
+      continue;
+    }
+    seenBookHashes.add(item.contentHash);
+    books.push(item as unknown as BookRecord);
+  }
+
+  const rawAnnotations = await readJson<unknown>('data/pageAnnotations.json', [], {
+    warnIfMissing: true,
+  });
+  if (!Array.isArray(rawAnnotations)) {
+    throw new Error('Arquivo inválido: data/pageAnnotations.json deve ser uma lista.');
+  }
+  const pageAnnotations: PageAnnotationRecord[] = [];
+  const seenAnnKeys = new Set<string>();
+  for (let i = 0; i < rawAnnotations.length; i++) {
+    const item = rawAnnotations[i];
+    if (
+      !isPlainObject(item) ||
+      !isSafeIdentifier(item.contentHash) ||
+      typeof item.pageNumber !== 'number' ||
+      !Number.isInteger(item.pageNumber) ||
+      item.pageNumber < 1 ||
+      !Array.isArray(item.strokes) ||
+      !Array.isArray(item.blocks) ||
+      !Array.isArray(item.pdfAnchors)
+    ) {
+      throw new Error(
+        `Arquivo inválido: anotação malformada em data/pageAnnotations.json (item ${i + 1}).`,
+      );
+    }
+    const annKey = `${item.contentHash}::${item.pageNumber}`;
+    if (seenAnnKeys.has(annKey)) {
+      warnings.push(
+        `Anotação duplicada ignorada no backup (pág. ${item.pageNumber} de ${item.contentHash.slice(0, 8)}).`,
+      );
+      continue;
+    }
+    seenAnnKeys.add(annKey);
+    pageAnnotations.push(item as unknown as PageAnnotationRecord);
+  }
+
+  const rawLinks = await readJson<unknown>('data/links.json', [], {
+    warnIfMissing: true,
+  });
+  if (!Array.isArray(rawLinks)) {
+    throw new Error('Arquivo inválido: data/links.json deve ser uma lista.');
+  }
+  const links: LinkRecord[] = [];
+  const seenLinkIds = new Set<string>();
+  for (let i = 0; i < rawLinks.length; i++) {
+    const item = rawLinks[i];
+    if (
+      !isPlainObject(item) ||
+      !isSafeIdentifier(item.id) ||
+      !isPlainObject(item.from) ||
+      !isSafeIdentifier(item.from.bookHash) ||
+      typeof item.from.pageNumber !== 'number' ||
+      !isPlainObject(item.to) ||
+      !isSafeIdentifier(item.to.bookHash) ||
+      typeof item.to.pageNumber !== 'number'
+    ) {
+      throw new Error(
+        `Arquivo inválido: ligação malformada em data/links.json (item ${i + 1}).`,
+      );
+    }
+    if (seenLinkIds.has(item.id)) {
+      warnings.push(`Ligação duplicada ignorada no backup: ${item.id}.`);
+      continue;
+    }
+    seenLinkIds.add(item.id);
+    links.push(item as unknown as LinkRecord);
+  }
+
+  const rawAssetMetas = await readJson<unknown>('data/assets.json', [], {
+    warnIfMissing: true,
+  });
+  if (!Array.isArray(rawAssetMetas)) {
+    throw new Error('Arquivo inválido: data/assets.json deve ser uma lista.');
+  }
+  const assetMetas: SerializedAssetMeta[] = [];
+  const seenAssetIds = new Set<string>();
+  for (let i = 0; i < rawAssetMetas.length; i++) {
+    const item = rawAssetMetas[i];
+    if (
+      !isPlainObject(item) ||
+      !isSafeIdentifier(item.id) ||
+      typeof item.mimeType !== 'string' ||
+      !isSafeZipEntryPath(item.entryPath)
+    ) {
+      throw new Error(
+        `Arquivo inválido: metadado de imagem malformado em data/assets.json (item ${i + 1}).`,
+      );
+    }
+    if (seenAssetIds.has(item.id)) {
+      warnings.push(`Imagem duplicada ignorada no backup: ${item.id}.`);
+      continue;
+    }
+    seenAssetIds.add(item.id);
+    assetMetas.push(item as unknown as SerializedAssetMeta);
+  }
+
+  // P3: verifica checksums SHA-256 dos JSONs se presentes no manifesto
+  const checksums = isPlainObject(manifest.integrityChecksums)
+    ? (manifest.integrityChecksums as Record<string, string>)
+    : null;
+  if (checksums) {
+    const jsonPaths = [
+      'data/settings.json',
+      'data/collections.json',
+      'data/books.json',
+      'data/pageAnnotations.json',
+      'data/links.json',
+      'data/assets.json',
+    ];
+    for (const jsonPath of jsonPaths) {
+      const expected = checksums[jsonPath];
+      const entry = zip.file(jsonPath);
+      if (!expected || !entry) continue;
+      const rawBytes = await entry.async('uint8array');
+      const actual = await computeSha256HexOrNull(rawBytes);
+      if (actual && actual.toLowerCase() !== expected.toLowerCase()) {
+        warnings.push(
+          `Checksum SHA-256 divergente para ${jsonPath}: arquivo pode ter sido alterado ou corrompido.`,
+        );
+      }
+    }
+  }
+
+  const corruptAssets: BackupMissingAssetEntry[] = [];
   const assets: AssetRecord[] = [];
   for (const meta of assetMetas) {
     const entry = zip.file(meta.entryPath);
-    if (!entry) continue;
+    if (!entry) {
+      missingAssets.push({ id: meta.id, entryPath: meta.entryPath });
+      continue;
+    }
     const raw = await entry.async('uint8array');
     const copy = new Uint8Array(raw.byteLength);
     copy.set(raw);
+
+    const expectedChecksum = checksums?.[meta.entryPath];
+    if (expectedChecksum) {
+      const actualChecksum = await computeSha256HexOrNull(copy);
+      if (
+        actualChecksum &&
+        actualChecksum.toLowerCase() !== expectedChecksum.toLowerCase()
+      ) {
+        corruptAssets.push({ id: meta.id, entryPath: meta.entryPath });
+        continue;
+      }
+    }
+
     assets.push({
       id: meta.id,
       mimeType: meta.mimeType,
-      width: meta.width,
-      height: meta.height,
-      createdAt: meta.createdAt,
+      width: typeof meta.width === 'number' ? meta.width : 0,
+      height: typeof meta.height === 'number' ? meta.height : 0,
+      createdAt: typeof meta.createdAt === 'number' ? meta.createdAt : 0,
       blob: new Blob([copy.buffer], { type: meta.mimeType }),
     });
   }
 
+  // P3: valida referências (anotações órfãs, ligações órfãs e blocos apontando para imagens ausentes)
+  // Executa mesmo se data/books.json estiver vazio para não mascarar registros órfãos.
+  let orphanAnns = 0;
+  for (const ann of pageAnnotations) {
+    if (!seenBookHashes.has(ann.contentHash)) orphanAnns++;
+  }
+  if (orphanAnns > 0) {
+    warnings.push(
+      `${orphanAnns} página(s) anotada(s) referenciam livro(s) ausente(s) em data/books.json.`,
+    );
+  }
+
+  let orphanLinks = 0;
+  for (const link of links) {
+    if (
+      !seenBookHashes.has(link.from.bookHash) ||
+      !seenBookHashes.has(link.to.bookHash)
+    ) {
+      orphanLinks++;
+    }
+  }
+  if (orphanLinks > 0) {
+    warnings.push(
+      `${orphanLinks} ligação(ões) referenciam livro(s) ausente(s) em data/books.json.`,
+    );
+  }
+
+  const validAssetIds = new Set(assets.map((a) => a.id));
+  let missingAssetRefs = 0;
+  for (const ann of pageAnnotations) {
+    for (const block of ann.blocks) {
+      const assetId = (block as { assetId?: unknown }).assetId;
+      if (typeof assetId === 'string' && assetId && !validAssetIds.has(assetId)) {
+        missingAssetRefs++;
+      }
+    }
+  }
+  if (missingAssetRefs > 0) {
+    warnings.push(
+      `${missingAssetRefs} bloco(s) de anotação referenciam imagem/recorte não disponível neste backup.`,
+    );
+  }
+
+  const skippedInManifest: BackupSkippedPdfEntry[] = [];
+  if (Array.isArray(manifest.skippedPdfs)) {
+    for (const s of manifest.skippedPdfs) {
+      if (isPlainObject(s) && typeof s.contentHash === 'string' && typeof s.title === 'string') {
+        skippedInManifest.push({
+          contentHash: s.contentHash,
+          title: s.title,
+          fileName: typeof s.fileName === 'string' ? s.fileName : `${s.contentHash}.pdf`,
+          reason:
+            s.reason === 'integrity-mismatch' ||
+            s.reason === 'permission-required' ||
+            s.reason === 'missing' ||
+            s.reason === 'crypto-unavailable' ||
+            s.reason === 'error'
+              ? s.reason
+              : 'error',
+          message:
+            typeof s.message === 'string'
+              ? s.message
+              : defaultBackupSkipMessage('error'),
+        });
+      }
+    }
+  }
+  const skippedInManifestHashes = new Set(skippedInManifest.map((s) => s.contentHash));
+
+  const skippedAssetsInManifest: BackupSkippedAssetEntry[] = [];
+  if (Array.isArray(manifest.skippedAssets)) {
+    for (const s of manifest.skippedAssets) {
+      if (isPlainObject(s) && typeof s.id === 'string') {
+        skippedAssetsInManifest.push({
+          id: s.id,
+          mimeType: typeof s.mimeType === 'string' ? s.mimeType : 'application/octet-stream',
+          message:
+            typeof s.message === 'string'
+              ? s.message
+              : 'Imagem/recorte omitido na exportação.',
+        });
+      }
+    }
+  }
+
   const pdfBuffersByHash: Record<string, ArrayBuffer> = {};
+  const expectedPdfPaths = new Set<string>();
   for (const book of books) {
-    const entry = zip.file(`pdfs/${book.contentHash}.pdf`);
-    if (!entry) continue;
+    const pdfPath = `pdfs/${book.contentHash}.pdf`;
+    expectedPdfPaths.add(pdfPath);
+    const entry = zip.file(pdfPath);
+    if (!entry) {
+      if (manifest.includesPdfs && !skippedInManifestHashes.has(book.contentHash)) {
+        missingPdfs.push({
+          contentHash: book.contentHash,
+          title: book.title,
+          fileName: book.fileName,
+        });
+      }
+      continue;
+    }
+
     const raw = await entry.async('uint8array');
     const copy = new Uint8Array(raw.byteLength);
     copy.set(raw);
+
+    // P0: verifica integridade (SHA-256 ou legado fb-*) de todo PDF do backup
+    // antes de aceitar seus bytes para restauração.
+    const verification = await verifyPdfContentHash(copy.buffer, book.contentHash);
+    if (!verification.ok) {
+      invalidPdfs.push({
+        contentHash: book.contentHash,
+        title: book.title,
+        fileName: book.fileName,
+        reason: mapVerificationFailureToReason(verification.status),
+        message: describePdfValidationFailure(verification.status),
+      });
+      continue;
+    }
+
     pdfBuffersByHash[book.contentHash] = copy.buffer;
   }
+
+  // Detecta PDFs órfãos dentro da pasta pdfs/ não listados em books.json
+  for (const entryName of Object.keys(zip.files)) {
+    const zipEntry = zip.files[entryName];
+    if (
+      !zipEntry.dir &&
+      entryName.startsWith('pdfs/') &&
+      entryName.endsWith('.pdf') &&
+      !expectedPdfPaths.has(entryName)
+    ) {
+      warnings.push(
+        `Arquivo PDF não referenciado em data/books.json foi ignorado: ${entryName}.`,
+      );
+    }
+  }
+
+  // Valida contagens declaradas no manifesto contra os itens efetivamente lidos
+  const checkCount = (label: string, expected: number, actual: number) => {
+    if (expected !== actual) {
+      warnings.push(
+        `Contagem divergente no manifesto para ${label}: declarado ${expected}, encontrado ${actual}.`,
+      );
+    }
+  };
+  checkCount('livros', manifest.counts.books, books.length);
+  checkCount('organizadores', manifest.counts.collections, collections.length);
+  checkCount('páginas anotadas', manifest.counts.pageAnnotations, pageAnnotations.length);
+  checkCount('ligações', manifest.counts.links, links.length);
+  checkCount('imagens', manifest.counts.assets, assetMetas.length);
+  checkCount(
+    'PDFs válidos',
+    manifest.counts.pdfs,
+    Object.keys(pdfBuffersByHash).length,
+  );
+
+  const hasIssues =
+    warnings.length > 0 ||
+    invalidPdfs.length > 0 ||
+    missingPdfs.length > 0 ||
+    missingAssets.length > 0 ||
+    corruptAssets.length > 0 ||
+    skippedInManifest.length > 0 ||
+    skippedAssetsInManifest.length > 0;
 
   return {
     manifest,
@@ -260,6 +996,16 @@ export async function parseBackupZipArchive(
     links,
     assets,
     pdfBuffersByHash,
+    validation: {
+      warnings,
+      invalidPdfs,
+      missingPdfs,
+      missingAssets,
+      corruptAssets,
+      skippedInManifest,
+      skippedAssetsInManifest,
+      hasIssues,
+    },
   };
 }
 
@@ -270,6 +1016,7 @@ export function inspectBackupAgainstExisting(params: {
   existingAnnotations: PageAnnotationRecord[];
   existingLinks: LinkRecord[];
   existingAssetIds: Set<string>;
+  existingPdfHashes?: Set<string>;
 }): BackupInspectionReport {
   const {
     backup,
@@ -278,6 +1025,7 @@ export function inspectBackupAgainstExisting(params: {
     existingAnnotations,
     existingLinks,
     existingAssetIds,
+    existingPdfHashes,
   } = params;
 
   const existingBookByHash = new Map(existingBooks.map((b) => [b.contentHash, b]));
@@ -310,14 +1058,29 @@ export function inspectBackupAgainstExisting(params: {
   const backupLinkCounts = linkCountPerBook(backup.links);
   const existingLinkCounts = linkCountPerBook(existingLinks);
 
+  const invalidPdfHashes = new Set(
+    backup.validation.invalidPdfs.map((item) => item.contentHash),
+  );
   const booksNew: BookRecord[] = [];
   const booksConflict: BookRestoreConflictInfo[] = [];
+  let newBooksWithPdfCount = 0;
+  let newBooksWithoutPdfCount = 0;
+  let missingLocalPdfsRecoverableCount = 0;
 
   for (const b of backup.books) {
     const existing = existingBookByHash.get(b.contentHash);
+    const hasPdfInBackup = Boolean(backup.pdfBuffersByHash[b.contentHash]);
     if (!existing) {
       booksNew.push(b);
+      if (hasPdfInBackup) {
+        newBooksWithPdfCount++;
+      } else {
+        newBooksWithoutPdfCount++;
+      }
     } else {
+      if (hasPdfInBackup && existingPdfHashes && !existingPdfHashes.has(b.contentHash)) {
+        missingLocalPdfsRecoverableCount++;
+      }
       booksConflict.push({
         contentHash: b.contentHash,
         backupBook: b,
@@ -326,7 +1089,8 @@ export function inspectBackupAgainstExisting(params: {
         existingAnnotatedPages: existingAnnCounts.get(b.contentHash) ?? 0,
         backupLinksCount: backupLinkCounts.get(b.contentHash) ?? 0,
         existingLinksCount: existingLinkCounts.get(b.contentHash) ?? 0,
-        hasPdfInBackup: Boolean(backup.pdfBuffersByHash[b.contentHash]),
+        hasPdfInBackup,
+        hasInvalidPdfInBackup: invalidPdfHashes.has(b.contentHash),
       });
     }
   }
@@ -383,6 +1147,9 @@ export function inspectBackupAgainstExisting(params: {
     manifest: backup.manifest,
     booksNew,
     booksConflict,
+    newBooksWithPdfCount,
+    newBooksWithoutPdfCount,
+    missingLocalPdfsRecoverableCount,
     collectionsNew,
     collectionsConflict,
     newAnnotationPagesCount,
@@ -394,6 +1161,80 @@ export function inspectBackupAgainstExisting(params: {
     hasSettingsInBackup: Boolean(backup.settings),
     pdfsIncludedCount,
     hasAnyConflict,
+    validation: backup.validation,
+  };
+}
+
+/**
+ * Mescla preferências vindas do backup com os padrões atuais do Ktava,
+ * preservando sempre o histórico de backup deste dispositivo.
+ */
+export function mergeRestoredAppSettings(
+  backupSettings: AppSettings,
+  localSettings?: AppSettings | null,
+): AppSettings {
+  const defaults = createDefaultAppSettings();
+  const penDefaults = createDefaultPenAndMarginSettings();
+
+  const savedToolbar =
+    Array.isArray(backupSettings.toolbarItems) && backupSettings.toolbarItems.length > 0
+      ? backupSettings.toolbarItems
+      : defaults.toolbarItems;
+  const toolbarWithAnnotate = savedToolbar.includes('annotate')
+    ? savedToolbar
+    : [
+        ...savedToolbar.filter((i) => i !== 'fullscreen'),
+        'annotate' as const,
+        ...(savedToolbar.includes('fullscreen') ? ['fullscreen' as const] : []),
+      ];
+
+  return {
+    ...defaults,
+    ...backupSettings,
+    pageAppearance: {
+      ...defaults.pageAppearance,
+      ...(backupSettings.pageAppearance ?? {}),
+    },
+    homeCardVisibility: {
+      ...defaults.homeCardVisibility,
+      ...(backupSettings.homeCardVisibility ?? {}),
+    },
+    penAndMargin: {
+      ...penDefaults,
+      ...(backupSettings.penAndMargin ?? {}),
+      cursor: {
+        ...penDefaults.cursor,
+        ...(backupSettings.penAndMargin?.cursor ?? {}),
+      },
+      shortcuts: {
+        ...penDefaults.shortcuts,
+        ...(backupSettings.penAndMargin?.shortcuts ?? {}),
+      },
+      penPresets:
+        Array.isArray(backupSettings.penAndMargin?.penPresets) &&
+        backupSettings.penAndMargin.penPresets.length === 3
+          ? backupSettings.penAndMargin.penPresets
+          : penDefaults.penPresets,
+    },
+    homeSections:
+      Array.isArray(backupSettings.homeSections) && backupSettings.homeSections.length > 0
+        ? backupSettings.homeSections
+        : defaults.homeSections,
+    toolbarItems: toolbarWithAnnotate,
+    splitScreen: {
+      enabled: Boolean(backupSettings.splitScreen?.enabled),
+      secondaryBookHash: backupSettings.splitScreen?.secondaryBookHash ?? null,
+      splitRatio:
+        typeof backupSettings.splitScreen?.splitRatio === 'number' &&
+        Number.isFinite(backupSettings.splitScreen.splitRatio)
+          ? Math.max(0.25, Math.min(0.75, backupSettings.splitScreen.splitRatio))
+          : 0.5,
+    },
+    // Controle de backup pertence ao dispositivo atual e nunca é sobrescrito pelo arquivo restaurado.
+    lastBackupAt: localSettings?.lastBackupAt ?? null,
+    lastPartialBackupAt: localSettings?.lastPartialBackupAt ?? null,
+    lastBackupSaveMethod: localSettings?.lastBackupSaveMethod ?? null,
+    backupReminderDismissedAt: localSettings?.backupReminderDismissedAt ?? null,
   };
 }
 
@@ -405,8 +1246,12 @@ export function buildRestoreExecutionPlan(params: {
   existingLinks: LinkRecord[];
   existingAssetIds: Set<string>;
   existingPdfHashes: Set<string>;
+  existingSettings?: AppSettings | null;
   strategy: RestoreConflictStrategy;
   perBookStrategy?: Record<string, RestoreConflictStrategy>;
+  replaceCollections?: boolean;
+  replaceAssets?: boolean;
+  replaceCrossBookLinks?: boolean;
   restoreSettings: boolean;
 }): RestoreExecutionPlan {
   const {
@@ -417,8 +1262,12 @@ export function buildRestoreExecutionPlan(params: {
     existingLinks,
     existingAssetIds,
     existingPdfHashes,
+    existingSettings = null,
     strategy,
     perBookStrategy,
+    replaceCollections,
+    replaceAssets,
+    replaceCrossBookLinks = false,
     restoreSettings,
   } = params;
 
@@ -432,6 +1281,14 @@ export function buildRestoreExecutionPlan(params: {
   const strategyForBook = (hash: string): RestoreConflictStrategy =>
     perBookStrategy?.[hash] ?? strategy;
 
+  const hasPerBookKeepOverride = Object.values(perBookStrategy ?? {}).some(
+    (s) => s === 'keep-existing',
+  );
+  const shouldReplaceCollections =
+    replaceCollections ?? (strategy === 'replace-existing' && !hasPerBookKeepOverride);
+  const shouldReplaceAssets =
+    replaceAssets ?? (strategy === 'replace-existing' && !hasPerBookKeepOverride);
+
   const booksToWrite: BookRecord[] = [];
   let addedBooks = 0;
   let updatedBooks = 0;
@@ -440,9 +1297,16 @@ export function buildRestoreExecutionPlan(params: {
     const existing = existingBookMap.get(b.contentHash);
     const hasBackupPdf = Boolean(backup.pdfBuffersByHash[b.contentHash]);
     if (!existing) {
+      // Sem handle no backup: evita manter 'fs-handle' enganoso quando não há arquivo local.
+      // Se houver PDF no backup, applyBackupRestorePlan sobrescreve storageMode com o modo real gravado.
+      const initialStorageMode: PdfStorageMode = hasBackupPdf
+        ? 'opfs'
+        : b.storageMode === 'fs-handle'
+          ? 'idb'
+          : b.storageMode;
       booksToWrite.push({
         ...b,
-        storageMode: hasBackupPdf ? 'opfs' : b.storageMode,
+        storageMode: initialStorageMode,
       });
       addedBooks++;
     } else if (strategyForBook(b.contentHash) === 'replace-existing') {
@@ -458,9 +1322,13 @@ export function buildRestoreExecutionPlan(params: {
   }
 
   const collectionsToWrite: CollectionRecord[] = [];
+  let updatedCollections = 0;
   for (const col of backup.collections) {
-    if (!existingColIds.has(col.id) || strategy === 'replace-existing') {
+    if (!existingColIds.has(col.id)) {
       collectionsToWrite.push(col);
+    } else if (shouldReplaceCollections) {
+      collectionsToWrite.push(col);
+      updatedCollections++;
     }
   }
 
@@ -481,32 +1349,54 @@ export function buildRestoreExecutionPlan(params: {
   const linksToWrite: LinkRecord[] = [];
   let addedLinks = 0;
   let updatedLinks = 0;
+  let skippedConflictLinks = 0;
   for (const link of backup.links) {
     if (!existingLinkIds.has(link.id)) {
       linksToWrite.push(link);
       addedLinks++;
-    } else if (
-      strategyForBook(link.from.bookHash) === 'replace-existing' ||
-      strategyForBook(link.to.bookHash) === 'replace-existing'
-    ) {
+      continue;
+    }
+
+    const fromReplace = strategyForBook(link.from.bookHash) === 'replace-existing';
+    const toReplace = strategyForBook(link.to.bookHash) === 'replace-existing';
+    const isSameBook = link.from.bookHash === link.to.bookHash;
+    const fromExistsLocally = existingBookMap.has(link.from.bookHash);
+    const toExistsLocally = existingBookMap.has(link.to.bookHash);
+
+    const shouldReplaceLink =
+      (isSameBook && fromReplace) ||
+      (fromReplace && toReplace) ||
+      (fromReplace && !toExistsLocally) ||
+      (toReplace && !fromExistsLocally) ||
+      (replaceCrossBookLinks && (fromReplace || toReplace));
+
+    if (shouldReplaceLink) {
       linksToWrite.push(link);
       updatedLinks++;
+    } else if (fromReplace || toReplace) {
+      skippedConflictLinks++;
     }
   }
 
   const assetsToWrite: AssetRecord[] = [];
   let addedAssets = 0;
+  let updatedAssets = 0;
   for (const asset of backup.assets) {
     if (!existingAssetIds.has(asset.id)) {
       assetsToWrite.push(asset);
       addedAssets++;
-    } else if (strategy === 'replace-existing') {
+    } else if (shouldReplaceAssets) {
       assetsToWrite.push(asset);
+      updatedAssets++;
     }
   }
 
+  const invalidPdfHashes = new Set(
+    backup.validation.invalidPdfs.map((item) => item.contentHash),
+  );
   const pdfsToWrite: Array<{ contentHash: string; buffer: ArrayBuffer }> = [];
   for (const [hash, buffer] of Object.entries(backup.pdfBuffersByHash)) {
+    if (invalidPdfHashes.has(hash)) continue;
     if (!existingPdfHashes.has(hash) || strategyForBook(hash) === 'replace-existing') {
       pdfsToWrite.push({ contentHash: hash, buffer });
     }
@@ -519,18 +1409,123 @@ export function buildRestoreExecutionPlan(params: {
     linksToWrite,
     assetsToWrite,
     pdfsToWrite,
-    settingsToWrite: restoreSettings ? backup.settings : null,
+    settingsToWrite:
+      restoreSettings && backup.settings
+        ? mergeRestoredAppSettings(backup.settings, existingSettings)
+        : null,
     summary: {
       addedBooks,
       updatedBooks,
+      updatedCollections,
       addedAnnotations,
       updatedAnnotations,
       addedLinks,
       updatedLinks,
+      skippedConflictLinks,
       addedAssets,
+      updatedAssets,
       restoredPdfs: pdfsToWrite.length,
     },
   };
+}
+
+/**
+ * Ajusta o storageMode dos livros a gravar conforme o destino real onde cada
+ * PDF foi persistido ('opfs' ou 'idb').
+ */
+export function reconcileRestoredBookStorageModes(
+  booksToWrite: BookRecord[],
+  actualPdfStorageModes: ReadonlyMap<string, PdfStorageMode>,
+): BookRecord[] {
+  return booksToWrite.map((book) => {
+    const realMode = actualPdfStorageModes.get(book.contentHash);
+    if (!realMode || book.storageMode === realMode) {
+      return book;
+    }
+    return {
+      ...book,
+      storageMode: realMode,
+    };
+  });
+}
+
+export interface PdfRollbackSnapshot {
+  contentHash: string;
+  hadOpfs: boolean;
+  prevOpfsBuffer: ArrayBuffer | null;
+  hadIdb: boolean;
+  prevIdbBlob: Blob | null;
+}
+
+export interface AtomicRestoreAdapter {
+  snapshotPdf: (contentHash: string) => Promise<PdfRollbackSnapshot>;
+  writePdf: (contentHash: string, buffer: ArrayBuffer) => Promise<PdfStorageMode>;
+  rollbackPdf: (snapshot: PdfRollbackSnapshot) => Promise<void>;
+  commitMetadata: (booksToWrite: BookRecord[]) => Promise<void>;
+}
+
+/**
+ * Executa a restauração com defesa em profundidade:
+ * 1. Verifica novamente o hash de todos os PDFs antes de gravar qualquer byte.
+ * 2. Salva snapshots apenas dos PDFs locais que serão substituídos.
+ * 3. Persiste PDFs registrando o storageMode real ('opfs' ou 'idb').
+ * 4. Comita metadados/anotações no IndexedDB; em falha, reverte os PDFs gravados.
+ */
+export async function executeRestorePlanWithRollback(
+  plan: RestoreExecutionPlan,
+  adapter: AtomicRestoreAdapter,
+): Promise<Map<string, PdfStorageMode>> {
+  // 1. Defesa em profundidade: nenhum PDF corrompido é gravado sobre dados locais.
+  for (const pdfItem of plan.pdfsToWrite) {
+    const check = await verifyPdfContentHash(pdfItem.buffer, pdfItem.contentHash);
+    if (!check.ok) {
+      throw new Error(
+        `Restauração cancelada antes de alterar seus dados: ${describePdfValidationFailure(check.status)}`,
+      );
+    }
+  }
+
+  const snapshots: PdfRollbackSnapshot[] = [];
+  const actualModes = new Map<string, PdfStorageMode>();
+
+  try {
+    // 2. Grava PDFs guardando snapshot para rollback em caso de erro parcial.
+    for (const pdfItem of plan.pdfsToWrite) {
+      const snap = await adapter.snapshotPdf(pdfItem.contentHash);
+      snapshots.push(snap);
+      const writtenMode = await adapter.writePdf(
+        pdfItem.contentHash,
+        pdfItem.buffer,
+      );
+      actualModes.set(pdfItem.contentHash, writtenMode);
+    }
+
+    // 3. Reconcilia storageMode real dos livros e comita metadados em transação única.
+    const reconciledBooks = reconcileRestoredBookStorageModes(
+      plan.booksToWrite,
+      actualModes,
+    );
+    await adapter.commitMetadata(reconciledBooks);
+    return actualModes;
+  } catch (err) {
+    // 4. Rollback best-effort em ordem inversa para restaurar estado anterior.
+    let rollbackFailures = 0;
+    for (let i = snapshots.length - 1; i >= 0; i--) {
+      try {
+        await adapter.rollbackPdf(snapshots[i]);
+      } catch {
+        rollbackFailures++;
+      }
+    }
+    if (rollbackFailures > 0) {
+      const baseMessage =
+        err instanceof Error ? err.message : 'Falha durante a restauração.';
+      throw new Error(
+        `${baseMessage} Atenção: ${rollbackFailures} arquivo(s) PDF não puderam ser revertidos automaticamente — verifique sua biblioteca antes de continuar.`,
+      );
+    }
+    throw err;
+  }
 }
 
 export const BACKUP_REMINDER_INTERVAL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -542,11 +1537,54 @@ export interface BackupReminderDecision {
   reason: string;
 }
 
+export interface BackupCompletionClassification {
+  shouldUpdateLastBackupAt: boolean;
+  shouldUpdateLastPartialBackupAt: boolean;
+  shouldClearReminderDismissal: boolean;
+  isComplete: boolean;
+}
+
+/**
+ * Define como registrar o resultado de uma exportação de backup:
+ * apenas backups confirmados com PDFs incluídos e zero omissões atualizam
+ * lastBackupAt e silenciam o lembrete de cópia de segurança.
+ */
+export function classifyBackupCompletion(params: {
+  includePdfs: boolean;
+  skippedPdfsCount: number;
+  skippedAssetsCount?: number;
+  saveConfirmed: boolean;
+}): BackupCompletionClassification {
+  const {
+    includePdfs,
+    skippedPdfsCount,
+    skippedAssetsCount = 0,
+    saveConfirmed,
+  } = params;
+  if (!saveConfirmed) {
+    return {
+      shouldUpdateLastBackupAt: false,
+      shouldUpdateLastPartialBackupAt: false,
+      shouldClearReminderDismissal: false,
+      isComplete: false,
+    };
+  }
+  const isComplete =
+    includePdfs && skippedPdfsCount === 0 && skippedAssetsCount === 0;
+  return {
+    shouldUpdateLastBackupAt: isComplete,
+    shouldUpdateLastPartialBackupAt: !isComplete,
+    shouldClearReminderDismissal: isComplete,
+    isComplete,
+  };
+}
+
 export function evaluateBackupReminder(params: {
   booksCount: number;
   annotatedPagesCount: number;
   linksCount: number;
   lastBackupAt?: number | null;
+  lastPartialBackupAt?: number | null;
   dismissedAt?: number | null;
   now?: number;
 }): BackupReminderDecision {
@@ -555,6 +1593,7 @@ export function evaluateBackupReminder(params: {
     annotatedPagesCount,
     linksCount,
     lastBackupAt = null,
+    lastPartialBackupAt = null,
     dismissedAt = null,
     now = Date.now(),
   } = params;
@@ -584,7 +1623,9 @@ export function evaluateBackupReminder(params: {
     return {
       shouldRemind: true,
       daysSinceBackup: null,
-      reason: 'Você ainda não exportou uma cópia de segurança dos seus estudos.',
+      reason: lastPartialBackupAt
+        ? 'Apenas um backup parcial ou sem PDFs foi exportado. Faça um backup completo.'
+        : 'Você ainda não exportou uma cópia de segurança dos seus estudos.',
     };
   }
 
@@ -594,7 +1635,7 @@ export function evaluateBackupReminder(params: {
     return {
       shouldRemind: true,
       daysSinceBackup: days,
-      reason: `Último backup há ${days} ${days === 1 ? 'dia' : 'dias'}.`,
+      reason: `Último backup completo há ${days} ${days === 1 ? 'dia' : 'dias'}.`,
     };
   }
 

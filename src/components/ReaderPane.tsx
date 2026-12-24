@@ -547,6 +547,22 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
             return;
           }
           if (!result.buffer) {
+            if (result.integrityMismatch) {
+              recordDiagnostic(
+                'pdf-load-error',
+                result.error ?? 'Incompatibilidade de hash no PDF.',
+                {
+                  context: {
+                    bookHash: book.contentHash,
+                    paneRole,
+                    integrityMismatch: true,
+                    skippedSources: (result.skippedSources ?? [])
+                      .map((s) => `${s.source}:${s.reason}`)
+                      .join(','),
+                  },
+                },
+              );
+            }
             setLoadError(result.error ?? 'Arquivo PDF não encontrado.');
             setLoadStatus('error');
             return;
@@ -622,14 +638,35 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
           ? await api.requestPermission({ mode: 'read' })
           : 'granted';
         if (perm === 'granted') {
-          const file = await pendingHandle.getFile();
-          const buf = await file.arrayBuffer();
+          const result = await loadPdfBuffer(book);
+          if (!result.buffer) {
+            if (result.integrityMismatch) {
+              recordDiagnostic(
+                'pdf-load-error',
+                result.error ?? 'Incompatibilidade de hash no PDF.',
+                {
+                  context: {
+                    bookHash: book.contentHash,
+                    paneRole,
+                    integrityMismatch: true,
+                    skippedSources: (result.skippedSources ?? [])
+                      .map((s) => `${s.source}:${s.reason}`)
+                      .join(','),
+                  },
+                },
+              );
+            }
+            setPendingHandle(null);
+            setLoadError(result.error ?? 'Arquivo PDF não encontrado.');
+            setLoadStatus('error');
+            return;
+          }
           if (activePdfDocRef.current) {
             const prevDoc = activePdfDocRef.current;
             activePdfDocRef.current = null;
             void destroyPdfDocument(prevDoc);
           }
-          const doc = await openPdfDocument(buf);
+          const doc = await openPdfDocument(result.buffer);
           activePdfDocRef.current = doc;
           const firstPage = await doc.getPage(1);
           try {
@@ -643,6 +680,7 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
               // Ignora
             }
           }
+          setPendingHandle(null);
           setPdfDoc(doc);
           loadedBookHashRef.current = book.contentHash;
           setLoadStatus('ready');
@@ -3528,8 +3566,12 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
           )}
 
           {loadStatus === 'error' && (
-            <div className="flex h-full flex-col items-center justify-center gap-3 text-center">
-              <p className="max-w-md text-sm text-red-400">
+            <div
+              role="alert"
+              data-testid="reader-load-error"
+              className="flex h-full flex-col items-center justify-center gap-3 px-6 text-center"
+            >
+              <p className="max-w-md text-sm leading-relaxed text-red-400">
                 {loadError ?? 'Erro ao carregar este PDF.'}
               </p>
               <button

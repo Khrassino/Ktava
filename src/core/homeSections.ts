@@ -146,6 +146,8 @@ export function createDefaultAppSettings(): AppSettings {
       splitRatio: 0.5,
     },
     lastBackupAt: null,
+    lastPartialBackupAt: null,
+    lastBackupSaveMethod: null,
     backupReminderDismissedAt: null,
   };
 }

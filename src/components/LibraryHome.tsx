@@ -293,6 +293,7 @@ export const LibraryHome: React.FC<LibraryHomeProps> = ({
         annotatedPagesCount: backupActivityCounts.annotatedPagesCount,
         linksCount: backupActivityCounts.linksCount,
         lastBackupAt: settings.lastBackupAt,
+        lastPartialBackupAt: settings.lastPartialBackupAt,
         dismissedAt: settings.backupReminderDismissedAt,
       }),
     [
@@ -300,6 +301,7 @@ export const LibraryHome: React.FC<LibraryHomeProps> = ({
       backupActivityCounts.annotatedPagesCount,
       backupActivityCounts.linksCount,
       settings.lastBackupAt,
+      settings.lastPartialBackupAt,
       settings.backupReminderDismissedAt,
     ],
   );
@@ -1595,7 +1597,7 @@ export const LibraryHome: React.FC<LibraryHomeProps> = ({
         </header>
 
         {/* Área principal */}
-        <main className="mx-auto flex w-full max-w-6xl flex-1 flex-col px-5 py-7 sm:px-8">
+        <main className="flex w-full flex-1 flex-col px-5 py-7 sm:px-7">
           {importError && (
             <div
               role="alert"

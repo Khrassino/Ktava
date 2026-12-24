@@ -9,7 +9,11 @@ import type {
   SearchIndexPageRecord,
   WorkspaceSessionState,
 } from '../types/ktava';
-import type { RestoreExecutionPlan } from '../core/backup';
+import {
+  executeRestorePlanWithRollback,
+  type PdfRollbackSnapshot,
+  type RestoreExecutionPlan,
+} from '../core/backup';
 import {
   createDefaultAppSettings,
   createDefaultPenAndMarginSettings,
@@ -20,6 +24,13 @@ import {
   type StorageOverviewReport,
 } from '../core/storageStats';
 import { extractSearchExcerpt } from '../core/textNormalization';
+import {
+  resolveVerifiedPdfFromSources,
+  type HandleReadOutcome,
+  type PdfIntegrityFailureReason,
+  type PdfStorageSource,
+  type SkippedPdfSource,
+} from '../core/pdfIntegrity';
 
 const DB_NAME = 'ktava-db';
 const DB_VERSION = 2;
@@ -615,15 +626,35 @@ async function savePdfToOpfs(
 ): Promise<boolean> {
   const dir = await getOpfsDir();
   if (!dir) return false;
+  let existedBefore = false;
+  try {
+    await dir.getFileHandle(`${contentHash}.pdf`);
+    existedBefore = true;
+  } catch {
+    existedBefore = false;
+  }
+
+  let writable: FileSystemWritableFileStream | null = null;
   try {
     const fileHandle = await dir.getFileHandle(`${contentHash}.pdf`, {
       create: true,
     });
-    const writable = await fileHandle.createWritable();
+    writable = await fileHandle.createWritable();
     await writable.write(buffer);
     await writable.close();
+    writable = null;
     return true;
   } catch {
+    if (writable) {
+      try {
+        await writable.abort();
+      } catch {
+        // Ignora falha ao abortar stream já interrompido
+      }
+    }
+    if (!existedBefore) {
+      await deletePdfFromOpfs(contentHash);
+    }
     return false;
   }
 }
@@ -700,74 +731,86 @@ export async function updateFileHandleForBook(
 
 export interface PdfLoadResult {
   buffer: ArrayBuffer | null;
+  source?: PdfStorageSource;
   needsPermission?: boolean;
   handle?: FileSystemFileHandle;
   error?: string;
+  failureReason?: PdfIntegrityFailureReason;
+  integrityMismatch?: boolean;
+  usedFallbackSource?: boolean;
+  skippedSources?: SkippedPdfSource[];
 }
 
-export async function loadPdfBuffer(book: BookRecord): Promise<PdfLoadResult> {
-  if (book.storageMode === 'fs-handle') {
+async function readPdfFromIdb(contentHash: string): Promise<ArrayBuffer | null> {
+  try {
+    const db = await openDb();
+    const tx = db.transaction('pdfBlobs', 'readonly');
+    const blobRecord = await idbReq<
+      { contentHash: string; blob: Blob } | undefined
+    >(tx.objectStore('pdfBlobs').get(contentHash));
+    if (blobRecord?.blob) {
+      return await blobRecord.blob.arrayBuffer();
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+async function readPdfFromFileHandle(
+  contentHash: string,
+  allowInteractivePrompt: boolean,
+): Promise<HandleReadOutcome<FileSystemFileHandle>> {
+  try {
     const db = await openDb();
     const tx = db.transaction('fileHandles', 'readonly');
     const record = await idbReq<
       { contentHash: string; handle: FileSystemFileHandle } | undefined
-    >(tx.objectStore('fileHandles').get(book.contentHash));
+    >(tx.objectStore('fileHandles').get(contentHash));
 
-    if (record?.handle) {
+    if (!record?.handle) {
+      return {};
+    }
+
+    const permApi = record.handle as FileSystemFileHandle & {
+      queryPermission?: (desc: { mode: 'read' }) => Promise<PermissionState>;
+      requestPermission?: (desc: { mode: 'read' }) => Promise<PermissionState>;
+    };
+    let state: PermissionState = 'granted';
+    if (typeof permApi.queryPermission === 'function') {
+      state = await permApi.queryPermission({ mode: 'read' });
+    }
+    if (
+      state !== 'granted' &&
+      allowInteractivePrompt &&
+      typeof permApi.requestPermission === 'function'
+    ) {
       try {
-        const permApi = record.handle as FileSystemFileHandle & {
-          queryPermission?: (desc: { mode: 'read' }) => Promise<PermissionState>;
-          requestPermission?: (desc: { mode: 'read' }) => Promise<PermissionState>;
-        };
-        let state: PermissionState = 'granted';
-        if (typeof permApi.queryPermission === 'function') {
-          state = await permApi.queryPermission({ mode: 'read' });
-        }
-        if (state !== 'granted' && typeof permApi.requestPermission === 'function') {
-          try {
-            state = await permApi.requestPermission({ mode: 'read' });
-          } catch {
-            return {
-              buffer: null,
-              needsPermission: true,
-              handle: record.handle,
-            };
-          }
-        }
-        if (state !== 'granted') {
-          return {
-            buffer: null,
-            needsPermission: true,
-            handle: record.handle,
-          };
-        }
-        const file = await record.handle.getFile();
-        return { buffer: await file.arrayBuffer() };
+        state = await permApi.requestPermission({ mode: 'read' });
       } catch {
-        // Continua para tentar OPFS/IDB caso o arquivo original tenha sido movido
+        return { needsPermission: true, handle: record.handle };
       }
     }
+    if (state !== 'granted') {
+      return { needsPermission: true, handle: record.handle };
+    }
+    const file = await record.handle.getFile();
+    return { buffer: await file.arrayBuffer(), handle: record.handle };
+  } catch {
+    return { error: true };
   }
+}
 
-  const opfsBuffer = await readPdfFromOpfs(book.contentHash);
-  if (opfsBuffer) {
-    return { buffer: opfsBuffer };
-  }
-
-  const db = await openDb();
-  const tx = db.transaction('pdfBlobs', 'readonly');
-  const blobRecord = await idbReq<
-    { contentHash: string; blob: Blob } | undefined
-  >(tx.objectStore('pdfBlobs').get(book.contentHash));
-  if (blobRecord?.blob) {
-    return { buffer: await blobRecord.blob.arrayBuffer() };
-  }
-
-  return {
-    buffer: null,
-    error:
-      'Não foi possível localizar o arquivo PDF. Se ele foi movido no disco, reimporte o mesmo arquivo para reconectar.',
-  };
+export async function loadPdfBuffer(book: BookRecord): Promise<PdfLoadResult> {
+  return resolveVerifiedPdfFromSources<FileSystemFileHandle>({
+    expectedHash: book.contentHash,
+    storageMode: book.storageMode,
+    allowInteractivePermissionPrompt: true,
+    fallbackOnPermissionRequired: false,
+    readHandle: () => readPdfFromFileHandle(book.contentHash, true),
+    readOpfs: () => readPdfFromOpfs(book.contentHash),
+    readIdb: () => readPdfFromIdb(book.contentHash),
+  });
 }
 
 // ============================================================================
@@ -812,53 +855,59 @@ export async function loadAllAssets(): Promise<AssetRecord[]> {
   return all ?? [];
 }
 
+export interface PdfBackupReadResult {
+  buffer: ArrayBuffer | null;
+  source?: PdfStorageSource;
+  reason?: 'ok' | PdfIntegrityFailureReason | 'error';
+  error?: string;
+  usedFallbackSource?: boolean;
+  skippedSources?: SkippedPdfSource[];
+}
+
 /**
- * Lê o PDF para backup sem disparar prompts interativos de permissão.
+ * Lê e verifica a integridade do PDF para backup sem disparar prompts
+ * interativos de permissão. Caso o handle externo esteja alterado ou sem
+ * permissão, procura uma cópia interna válida no OPFS ou IndexedDB.
+ */
+export async function readPdfForBackupWithStatus(
+  book: BookRecord,
+): Promise<PdfBackupReadResult> {
+  const result = await resolveVerifiedPdfFromSources<FileSystemFileHandle>({
+    expectedHash: book.contentHash,
+    storageMode: book.storageMode,
+    allowInteractivePermissionPrompt: false,
+    fallbackOnPermissionRequired: true,
+    readHandle: () => readPdfFromFileHandle(book.contentHash, false),
+    readOpfs: () => readPdfFromOpfs(book.contentHash),
+    readIdb: () => readPdfFromIdb(book.contentHash),
+  });
+
+  if (result.buffer) {
+    return {
+      buffer: result.buffer,
+      source: result.source,
+      reason: 'ok',
+      usedFallbackSource: result.usedFallbackSource,
+      skippedSources: result.skippedSources,
+    };
+  }
+
+  return {
+    buffer: null,
+    reason: result.failureReason ?? 'missing',
+    error: result.error,
+    skippedSources: result.skippedSources,
+  };
+}
+
+/**
+ * Lê o PDF verificado para backup sem disparar prompts interativos de permissão.
  */
 export async function readPdfBufferForBackup(
   book: BookRecord,
 ): Promise<ArrayBuffer | null> {
-  if (book.storageMode === 'fs-handle') {
-    try {
-      const db = await openDb();
-      const tx = db.transaction('fileHandles', 'readonly');
-      const record = await idbReq<
-        { contentHash: string; handle: FileSystemFileHandle } | undefined
-      >(tx.objectStore('fileHandles').get(book.contentHash));
-      if (record?.handle) {
-        const permApi = record.handle as FileSystemFileHandle & {
-          queryPermission?: (desc: { mode: 'read' }) => Promise<PermissionState>;
-        };
-        const perm =
-          typeof permApi.queryPermission === 'function'
-            ? await permApi.queryPermission({ mode: 'read' })
-            : 'granted';
-        if (perm === 'granted') {
-          const file = await record.handle.getFile();
-          return await file.arrayBuffer();
-        }
-      }
-    } catch {
-      // Fallback para OPFS/IDB abaixo
-    }
-  }
-
-  const opfsBuffer = await readPdfFromOpfs(book.contentHash);
-  if (opfsBuffer) return opfsBuffer;
-
-  try {
-    const db = await openDb();
-    const tx = db.transaction('pdfBlobs', 'readonly');
-    const blobRecord = await idbReq<
-      { contentHash: string; blob: Blob } | undefined
-    >(tx.objectStore('pdfBlobs').get(book.contentHash));
-    if (blobRecord?.blob) {
-      return await blobRecord.blob.arrayBuffer();
-    }
-  } catch {
-    // Sem cópia local
-  }
-  return null;
+  const result = await readPdfForBackupWithStatus(book);
+  return result.buffer;
 }
 
 export async function getExistingPdfHashes(): Promise<Set<string>> {
@@ -871,8 +920,15 @@ export async function getExistingPdfHashes(): Promise<Set<string>> {
       };
       if (typeof iterableDir.keys === 'function') {
         for await (const name of iterableDir.keys()) {
-          if (name.endsWith('.pdf')) {
-            hashes.add(name.slice(0, -4));
+          if (!name.endsWith('.pdf')) continue;
+          try {
+            const fh = await dir.getFileHandle(name);
+            const file = await fh.getFile();
+            if (file.size > 0) {
+              hashes.add(name.slice(0, -4));
+            }
+          } catch {
+            // Ignora arquivo inacessível ou removido durante a listagem
           }
         }
       }
@@ -884,9 +940,13 @@ export async function getExistingPdfHashes(): Promise<Set<string>> {
   try {
     const db = await openDb();
     const tx = db.transaction('pdfBlobs', 'readonly');
-    const keys = await idbReq<IDBValidKey[]>(tx.objectStore('pdfBlobs').getAllKeys());
-    for (const k of keys ?? []) {
-      if (typeof k === 'string') hashes.add(k);
+    const records = await idbReq<Array<{ contentHash: string; blob: Blob }>>(
+      tx.objectStore('pdfBlobs').getAll(),
+    );
+    for (const rec of records ?? []) {
+      if (typeof rec?.contentHash === 'string' && rec.blob && rec.blob.size > 0) {
+        hashes.add(rec.contentHash);
+      }
     }
   } catch {
     // Ignora
@@ -1113,53 +1173,297 @@ export async function clearRuntimeCachePreservingUserData(): Promise<{
   };
 }
 
+async function readPdfBlobRecordFromIdb(
+  contentHash: string,
+): Promise<Blob | null> {
+  try {
+    const db = await openDb();
+    const tx = db.transaction('pdfBlobs', 'readonly');
+    const blobRecord = await idbReq<
+      { contentHash: string; blob: Blob } | undefined
+    >(tx.objectStore('pdfBlobs').get(contentHash));
+    return blobRecord?.blob ?? null;
+  } catch {
+    return null;
+  }
+}
+
+async function deletePdfFromIdb(contentHash: string): Promise<void> {
+  try {
+    const db = await openDb();
+    const tx = db.transaction('pdfBlobs', 'readwrite');
+    tx.objectStore('pdfBlobs').delete(contentHash);
+    await txDone(tx);
+  } catch {
+    // Ignora falha ao remover registro no rollback
+  }
+}
+
 export async function applyBackupRestorePlan(
   plan: RestoreExecutionPlan,
 ): Promise<void> {
-  // 1. Grava PDFs restaurados primeiro (OPFS / IDB) para já ficarem acessíveis ao abrir
-  for (const pdfItem of plan.pdfsToWrite) {
-    await storePdfBinaryOrHandle({
-      contentHash: pdfItem.contentHash,
-      buffer: pdfItem.buffer,
-      fileHandle: null,
-    });
+  await executeRestorePlanWithRollback(plan, {
+    snapshotPdf: async (contentHash): Promise<PdfRollbackSnapshot> => {
+      const [prevOpfsBuffer, prevIdbBlob] = await Promise.all([
+        readPdfFromOpfs(contentHash),
+        readPdfBlobRecordFromIdb(contentHash),
+      ]);
+      return {
+        contentHash,
+        hadOpfs: prevOpfsBuffer !== null,
+        prevOpfsBuffer,
+        hadIdb: prevIdbBlob !== null,
+        prevIdbBlob,
+      };
+    },
+    writePdf: async (contentHash, buffer) =>
+      storePdfBinaryOrHandle({
+        contentHash,
+        buffer,
+        fileHandle: null,
+      }),
+    rollbackPdf: async (snapshot) => {
+      if (
+        snapshot.hadOpfs &&
+        snapshot.prevOpfsBuffer &&
+        snapshot.prevOpfsBuffer.byteLength > 0
+      ) {
+        const restoredInOpfs = await savePdfToOpfs(
+          snapshot.contentHash,
+          snapshot.prevOpfsBuffer,
+        );
+        if (!restoredInOpfs) {
+          // Se o OPFS falhar no rollback, remove a entrada possivelmente alterada
+          // para não mascarar o fallback no IndexedDB (pdfBlobs).
+          await deletePdfFromOpfs(snapshot.contentHash);
+          const db = await openDb();
+          const tx = db.transaction('pdfBlobs', 'readwrite');
+          tx.objectStore('pdfBlobs').put({
+            contentHash: snapshot.contentHash,
+            blob: new Blob([snapshot.prevOpfsBuffer], {
+              type: 'application/pdf',
+            }),
+          });
+          await txDone(tx);
+          return;
+        }
+      } else {
+        await deletePdfFromOpfs(snapshot.contentHash);
+      }
+
+      if (
+        snapshot.hadIdb &&
+        snapshot.prevIdbBlob &&
+        snapshot.prevIdbBlob.size > 0
+      ) {
+        const db = await openDb();
+        const tx = db.transaction('pdfBlobs', 'readwrite');
+        tx.objectStore('pdfBlobs').put({
+          contentHash: snapshot.contentHash,
+          blob: snapshot.prevIdbBlob,
+        });
+        await txDone(tx);
+      } else {
+        await deletePdfFromIdb(snapshot.contentHash);
+      }
+    },
+    commitMetadata: async (reconciledBooks) => {
+      const db = await openDb();
+      const storeNames: string[] = [
+        'books',
+        'collections',
+        'pageAnnotations',
+        'links',
+        'assets',
+      ];
+      if (plan.settingsToWrite) {
+        storeNames.push('settings');
+      }
+
+      const tx = db.transaction(storeNames, 'readwrite');
+      const booksStore = tx.objectStore('books');
+      for (const b of reconciledBooks) {
+        booksStore.put(b);
+      }
+      const colsStore = tx.objectStore('collections');
+      for (const c of plan.collectionsToWrite) {
+        colsStore.put(c);
+      }
+      const annStore = tx.objectStore('pageAnnotations');
+      for (const a of plan.annotationsToWrite) {
+        annStore.put(a);
+      }
+      const linksStore = tx.objectStore('links');
+      for (const l of plan.linksToWrite) {
+        linksStore.put(l);
+      }
+      const assetsStore = tx.objectStore('assets');
+      for (const asset of plan.assetsToWrite) {
+        assetsStore.put(asset);
+      }
+      if (plan.settingsToWrite) {
+        tx.objectStore('settings').put({ ...plan.settingsToWrite, id: 'app' });
+      }
+      await txDone(tx);
+    },
+  });
+}
+
+export interface LocalBackupReadiness {
+  booksCount: number;
+  collectionsCount: number;
+  annotatedPagesCount: number;
+  linksCount: number;
+  assetsCount: number;
+  pdfsReadyCount: number;
+  pdfsNeedingPermissionCount: number;
+  pdfsMissingCount: number;
+  pdfBytesTotal: number;
+  assetBytesTotal: number;
+  metadataBytesEstimate: number;
+}
+
+/**
+ * Inspeciona rapidamente o armazenamento local (sem prompts interativos nem
+ * leitura integral de bytes) para exibir uma prévia fiel antes do backup.
+ */
+export async function inspectLocalBackupReadiness(): Promise<LocalBackupReadiness> {
+  const [books, collections, annotations, links, assets, settings] =
+    await Promise.all([
+      loadAllBooks(),
+      loadCollections(),
+      loadAllPageAnnotations(),
+      loadAllLinks(),
+      loadAllAssets(),
+      loadSettings(),
+    ]);
+
+  let opfsDir: FileSystemDirectoryHandle | null = null;
+  try {
+    opfsDir = await getOpfsDir();
+  } catch {
+    opfsDir = null;
   }
 
   const db = await openDb();
-  const storeNames: string[] = [
-    'books',
-    'collections',
-    'pageAnnotations',
-    'links',
-    'assets',
-  ];
-  if (plan.settingsToWrite) {
-    storeNames.push('settings');
+  const idbSizeByHash = new Map<string, number>();
+  try {
+    const tx = db.transaction('pdfBlobs', 'readonly');
+    const records = await idbReq<Array<{ contentHash: string; blob: Blob }>>(
+      tx.objectStore('pdfBlobs').getAll(),
+    );
+    for (const r of records ?? []) {
+      if (r?.contentHash && r.blob?.size > 0) {
+        idbSizeByHash.set(r.contentHash, r.blob.size);
+      }
+    }
+  } catch {
+    // Ignora falha ao medir pdfBlobs
   }
 
-  const tx = db.transaction(storeNames, 'readwrite');
-  const booksStore = tx.objectStore('books');
-  for (const b of plan.booksToWrite) {
-    booksStore.put(b);
+  const handleByHash = new Map<string, FileSystemFileHandle>();
+  try {
+    const tx = db.transaction('fileHandles', 'readonly');
+    const records = await idbReq<
+      Array<{ contentHash: string; handle: FileSystemFileHandle }>
+    >(tx.objectStore('fileHandles').getAll());
+    for (const r of records ?? []) {
+      if (r?.contentHash && r.handle) {
+        handleByHash.set(r.contentHash, r.handle);
+      }
+    }
+  } catch {
+    // Ignora falha ao listar fileHandles
   }
-  const colsStore = tx.objectStore('collections');
-  for (const c of plan.collectionsToWrite) {
-    colsStore.put(c);
+
+  let pdfsReadyCount = 0;
+  let pdfsNeedingPermissionCount = 0;
+  let pdfsMissingCount = 0;
+  let pdfBytesTotal = 0;
+
+  for (const book of books) {
+    let foundReadySize: number | null = null;
+    let needsPermission = false;
+
+    // 1. Verifica handle externo (somente queryPermission, sem abrir diálogo)
+    const handle = handleByHash.get(book.contentHash);
+    if (handle) {
+      try {
+        const permApi = handle as FileSystemFileHandle & {
+          queryPermission?: (desc: { mode: 'read' }) => Promise<PermissionState>;
+        };
+        const state: PermissionState =
+          typeof permApi.queryPermission === 'function'
+            ? await permApi.queryPermission({ mode: 'read' })
+            : 'granted';
+        if (state === 'granted') {
+          const file = await handle.getFile();
+          if (file.size > 0) {
+            foundReadySize = file.size;
+          }
+        } else {
+          needsPermission = true;
+        }
+      } catch {
+        // Handle inválido/removido — tenta cópias internas abaixo
+      }
+    }
+
+    // 2. Verifica OPFS
+    if (foundReadySize === null && opfsDir) {
+      try {
+        const fh = await opfsDir.getFileHandle(`${book.contentHash}.pdf`);
+        const file = await fh.getFile();
+        if (file.size > 0) {
+          foundReadySize = file.size;
+        }
+      } catch {
+        // Não está no OPFS
+      }
+    }
+
+    // 3. Verifica IndexedDB (pdfBlobs)
+    if (foundReadySize === null) {
+      const idbSize = idbSizeByHash.get(book.contentHash);
+      if (idbSize && idbSize > 0) {
+        foundReadySize = idbSize;
+      }
+    }
+
+    if (foundReadySize !== null) {
+      pdfsReadyCount++;
+      pdfBytesTotal += foundReadySize;
+    } else if (needsPermission) {
+      pdfsNeedingPermissionCount++;
+    } else {
+      pdfsMissingCount++;
+    }
   }
-  const annStore = tx.objectStore('pageAnnotations');
-  for (const a of plan.annotationsToWrite) {
-    annStore.put(a);
+
+  let assetBytesTotal = 0;
+  for (const asset of assets) {
+    assetBytesTotal += asset.blob?.size ?? 0;
   }
-  const linksStore = tx.objectStore('links');
-  for (const l of plan.linksToWrite) {
-    linksStore.put(l);
-  }
-  const assetsStore = tx.objectStore('assets');
-  for (const asset of plan.assetsToWrite) {
-    assetsStore.put(asset);
-  }
-  if (plan.settingsToWrite) {
-    tx.objectStore('settings').put({ ...plan.settingsToWrite, id: 'app' });
-  }
-  await txDone(tx);
+
+  const metadataBytesEstimate =
+    estimateJsonBytes(settings) +
+    estimateJsonBytes(collections) +
+    estimateJsonBytes(books) +
+    estimateJsonBytes(annotations) +
+    estimateJsonBytes(links) +
+    assets.length * 180;
+
+  return {
+    booksCount: books.length,
+    collectionsCount: collections.length,
+    annotatedPagesCount: annotations.length,
+    linksCount: links.length,
+    assetsCount: assets.length,
+    pdfsReadyCount,
+    pdfsNeedingPermissionCount,
+    pdfsMissingCount,
+    pdfBytesTotal,
+    assetBytesTotal,
+    metadataBytesEstimate,
+  };
 }

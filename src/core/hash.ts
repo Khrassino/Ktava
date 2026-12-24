@@ -1,14 +1,39 @@
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
+const LEGACY_FALLBACK_RE = /^fb-[0-9a-f]+-[0-9a-f]+-[0-9a-f]+$/i;
+
+export const PDF_INTEGRITY_MISMATCH_MESSAGE =
+  'O arquivo PDF foi alterado ou substituído desde a importação original. Para preservar a associação das suas anotações ao documento original, reimporte-o como um novo documento.';
+
+export type PdfHashAlgorithm = 'sha256' | 'legacy' | 'unknown';
+
+export type PdfHashVerificationStatus =
+  | 'match'
+  | 'mismatch'
+  | 'empty'
+  | 'crypto-unavailable'
+  | 'unrecognized-format';
+
+export interface PdfHashVerificationResult {
+  ok: boolean;
+  status: PdfHashVerificationStatus;
+  algorithm: PdfHashAlgorithm;
+  actualHash: string | null;
+}
+
+export function isSha256Hash(hash: string): boolean {
+  return SHA256_HEX_RE.test(hash.trim());
+}
+
+export function isLegacyFallbackHash(hash: string): boolean {
+  return LEGACY_FALLBACK_RE.test(hash.trim());
+}
+
 /**
- * Calcula o hash SHA-256 do conteúdo do arquivo PDF para identificá-lo
- * independentemente do nome do arquivo no sistema.
+ * Calcula o identificador alternativo determinístico usado quando
+ * crypto.subtle não está disponível. Mantido intacto para compatibilidade
+ * com documentos legados já importados.
  */
-export async function computeFileSha256(buffer: ArrayBuffer): Promise<string> {
-  if (typeof crypto !== 'undefined' && crypto.subtle) {
-    const digest = await crypto.subtle.digest('SHA-256', buffer);
-    const bytes = new Uint8Array(digest);
-    return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
-  }
-  // Fallback determinístico caso crypto.subtle não esteja disponível em contexto inseguro
+export function computeLegacyFallbackHash(buffer: ArrayBuffer): string {
   const bytes = new Uint8Array(buffer);
   let h1 = 0x811c9dc5;
   let h2 = 0x9e3779b9;
@@ -20,6 +45,91 @@ export async function computeFileSha256(buffer: ArrayBuffer): Promise<string> {
     h2 = Math.imul(h2, 0x85ebca6b);
   }
   return `fb-${bytes.length.toString(16)}-${(h1 >>> 0).toString(16)}-${(h2 >>> 0).toString(16)}`;
+}
+
+async function computeSha256Hex(buffer: ArrayBuffer): Promise<string | null> {
+  if (typeof crypto === 'undefined' || !crypto.subtle) {
+    return null;
+  }
+  const digest = await crypto.subtle.digest('SHA-256', buffer);
+  const bytes = new Uint8Array(digest);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+/**
+ * Calcula o hash SHA-256 do conteúdo do arquivo PDF para identificá-lo
+ * independentemente do nome do arquivo no sistema.
+ */
+export async function computeFileSha256(buffer: ArrayBuffer): Promise<string> {
+  const sha256 = await computeSha256Hex(buffer);
+  if (sha256) {
+    return sha256;
+  }
+  // Fallback determinístico caso crypto.subtle não esteja disponível em contexto inseguro
+  return computeLegacyFallbackHash(buffer);
+}
+
+/**
+ * Verifica se os bytes recuperados do PDF correspondem ao contentHash
+ * registrado, reconhecendo tanto hashes SHA-256 quanto identificadores
+ * legados no formato `fb-...`.
+ */
+export async function verifyPdfContentHash(
+  buffer: ArrayBuffer,
+  expectedHash: string,
+): Promise<PdfHashVerificationResult> {
+  const normalizedExpected = expectedHash.trim();
+  const algorithm: PdfHashAlgorithm = isLegacyFallbackHash(normalizedExpected)
+    ? 'legacy'
+    : isSha256Hash(normalizedExpected)
+      ? 'sha256'
+      : 'unknown';
+
+  if (buffer.byteLength === 0) {
+    return {
+      ok: false,
+      status: 'empty',
+      algorithm,
+      actualHash: null,
+    };
+  }
+
+  if (algorithm === 'legacy') {
+    const actualHash = computeLegacyFallbackHash(buffer);
+    const ok = actualHash.toLowerCase() === normalizedExpected.toLowerCase();
+    return {
+      ok,
+      status: ok ? 'match' : 'mismatch',
+      algorithm,
+      actualHash,
+    };
+  }
+
+  if (algorithm === 'sha256') {
+    const actualHash = await computeSha256Hex(buffer);
+    if (!actualHash) {
+      return {
+        ok: false,
+        status: 'crypto-unavailable',
+        algorithm,
+        actualHash: null,
+      };
+    }
+    const ok = actualHash.toLowerCase() === normalizedExpected.toLowerCase();
+    return {
+      ok,
+      status: ok ? 'match' : 'mismatch',
+      algorithm,
+      actualHash,
+    };
+  }
+
+  return {
+    ok: false,
+    status: 'unrecognized-format',
+    algorithm: 'unknown',
+    actualHash: null,
+  };
 }
 
 /**

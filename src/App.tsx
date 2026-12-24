@@ -907,11 +907,20 @@ export default function App() {
         collections={collections}
         settings={settings}
         onClose={() => setBackupModalTab(null)}
-        onBackupCompleted={(ts) => {
+        onBackupCompleted={async (info) => {
+          const fresh = await loadSettings();
           handleUpdateSettings({
-            ...settings,
-            lastBackupAt: ts,
-            backupReminderDismissedAt: null,
+            ...fresh,
+            ...(info.shouldUpdateLastBackupAt
+              ? { lastBackupAt: info.timestamp }
+              : {}),
+            ...(info.shouldUpdateLastPartialBackupAt
+              ? { lastPartialBackupAt: info.timestamp }
+              : {}),
+            lastBackupSaveMethod: info.saveMethod,
+            ...(info.shouldClearReminderDismissal
+              ? { backupReminderDismissedAt: null }
+              : {}),
           });
         }}
         onRestoreApplied={handleReloadAfterRestore}
