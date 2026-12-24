@@ -20,6 +20,7 @@ import {
   type StorageOverviewReport,
 } from '../core/storageStats';
 import { extractSearchExcerpt } from '../core/textNormalization';
+import { matchesFileSha256 } from '../core/hash';
 
 const DB_NAME = 'ktava-db';
 const DB_VERSION = 2;
@@ -706,6 +707,8 @@ export interface PdfLoadResult {
 }
 
 export async function loadPdfBuffer(book: BookRecord): Promise<PdfLoadResult> {
+  let sourceHashMismatch = false;
+
   if (book.storageMode === 'fs-handle') {
     const db = await openDb();
     const tx = db.transaction('fileHandles', 'readonly');
@@ -742,7 +745,11 @@ export async function loadPdfBuffer(book: BookRecord): Promise<PdfLoadResult> {
           };
         }
         const file = await record.handle.getFile();
-        return { buffer: await file.arrayBuffer() };
+        const buffer = await file.arrayBuffer();
+        if (await matchesFileSha256(buffer, book.contentHash)) {
+          return { buffer };
+        }
+        sourceHashMismatch = true;
       } catch {
         // Continua para tentar OPFS/IDB caso o arquivo original tenha sido movido
       }
@@ -751,7 +758,10 @@ export async function loadPdfBuffer(book: BookRecord): Promise<PdfLoadResult> {
 
   const opfsBuffer = await readPdfFromOpfs(book.contentHash);
   if (opfsBuffer) {
-    return { buffer: opfsBuffer };
+    if (await matchesFileSha256(opfsBuffer, book.contentHash)) {
+      return { buffer: opfsBuffer };
+    }
+    sourceHashMismatch = true;
   }
 
   const db = await openDb();
@@ -760,13 +770,18 @@ export async function loadPdfBuffer(book: BookRecord): Promise<PdfLoadResult> {
     { contentHash: string; blob: Blob } | undefined
   >(tx.objectStore('pdfBlobs').get(book.contentHash));
   if (blobRecord?.blob) {
-    return { buffer: await blobRecord.blob.arrayBuffer() };
+    const buffer = await blobRecord.blob.arrayBuffer();
+    if (await matchesFileSha256(buffer, book.contentHash)) {
+      return { buffer };
+    }
+    sourceHashMismatch = true;
   }
 
   return {
     buffer: null,
-    error:
-      'Não foi possível localizar o arquivo PDF. Se ele foi movido no disco, reimporte o mesmo arquivo para reconectar.',
+    error: sourceHashMismatch
+      ? 'O arquivo PDF foi alterado desde a importação e não corresponde mais às anotações vinculadas. Reimporte o PDF atualizado como um novo documento.'
+      : 'Não foi possível localizar o arquivo PDF. Se ele foi movido no disco, reimporte o mesmo arquivo para reconectar.',
   };
 }
 
@@ -835,7 +850,10 @@ export async function readPdfBufferForBackup(
             : 'granted';
         if (perm === 'granted') {
           const file = await record.handle.getFile();
-          return await file.arrayBuffer();
+          const buffer = await file.arrayBuffer();
+          if (await matchesFileSha256(buffer, book.contentHash)) {
+            return buffer;
+          }
         }
       }
     } catch {
@@ -844,7 +862,12 @@ export async function readPdfBufferForBackup(
   }
 
   const opfsBuffer = await readPdfFromOpfs(book.contentHash);
-  if (opfsBuffer) return opfsBuffer;
+  if (
+    opfsBuffer &&
+    (await matchesFileSha256(opfsBuffer, book.contentHash))
+  ) {
+    return opfsBuffer;
+  }
 
   try {
     const db = await openDb();
@@ -853,7 +876,10 @@ export async function readPdfBufferForBackup(
       { contentHash: string; blob: Blob } | undefined
     >(tx.objectStore('pdfBlobs').get(book.contentHash));
     if (blobRecord?.blob) {
-      return await blobRecord.blob.arrayBuffer();
+      const buffer = await blobRecord.blob.arrayBuffer();
+      if (await matchesFileSha256(buffer, book.contentHash)) {
+        return buffer;
+      }
     }
   } catch {
     // Sem cópia local
