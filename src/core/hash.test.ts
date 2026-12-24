@@ -44,4 +44,8 @@ test('matchesFileSha256 rejects bytes that no longer match the stored PDF identi
 
   assert.equal(await matchesFileSha256(original, expectedHash), true);
   assert.equal(await matchesFileSha256(changed, expectedHash), false);
+  assert.equal(
+    await matchesFileSha256(original, 'fb-11-810bbb1d-9ca3093'),
+    true,
+  );
 });
