@@ -59,7 +59,7 @@ interface SavePickerWindow extends Window {
     }>;
   }) => Promise<{
     createWritable: () => Promise<{
-      write: (data: Blob) => Promise<void>;
+      write: (data: Blob | Uint8Array) => Promise<void>;
       close: () => Promise<void>;
       abort?: () => Promise<void>;
     }>;
@@ -258,37 +258,108 @@ export const BackupRestoreModal: React.FC<BackupRestoreModalProps> = ({
         loadAllAssets(),
       ]);
 
+      const dateTag = new Date().toISOString().slice(0, 10);
+      const fileName = `ktava-backup-${dateTag}.zip`;
+
+      // Quando showSaveFilePicker está disponível, abre o destino antes e grava em streaming
+      // para evitar acumular o backup inteiro em RAM.
+      const pickerWin = window as SavePickerWindow;
+      let streamWritable: {
+        write: (data: Blob | Uint8Array) => Promise<void>;
+        close: () => Promise<void>;
+        abort?: () => Promise<void>;
+      } | null = null;
+      let usedPicker = false;
+
+      if (typeof pickerWin.showSaveFilePicker === 'function') {
+        try {
+          const handle = await pickerWin.showSaveFilePicker({
+            suggestedName: fileName,
+            types: [
+              {
+                description: 'Backup do Ktava (.zip)',
+                accept: { 'application/zip': ['.zip'] },
+              },
+            ],
+          });
+          streamWritable = await handle.createWritable();
+          usedPicker = true;
+        } catch (err) {
+          if (err instanceof DOMException && err.name === 'AbortError') {
+            setInfoMsg(
+              'Exportação cancelada. O arquivo não foi salvo e o registro do último backup não foi alterado.',
+            );
+            return;
+          }
+          // Se o seletor falhar por restrição de iframe/ambiente, cai no fallback Blob/download
+          streamWritable = null;
+          usedPicker = false;
+        }
+      }
+
+      let buildResult: Awaited<ReturnType<typeof buildBackupZipBlob>>;
+      try {
+        buildResult = await buildBackupZipBlob({
+          settings: freshSettings,
+          collections: freshCollections,
+          books: freshBooks,
+          pageAnnotations: annotations,
+          links,
+          assets,
+          includePdfs,
+          signal: abortController.signal,
+          ...(streamWritable
+            ? {
+                onChunk: async (chunk: Uint8Array) => {
+                  await streamWritable!.write(chunk);
+                },
+              }
+            : {}),
+          readPdfWithStatus: readPdfForBackupWithStatus,
+          onProgress: (label, cur, tot) => {
+            setProgressLabel(`${label} (${cur}/${tot})`);
+          },
+        });
+      } catch (err) {
+        if (streamWritable) {
+          try {
+            await streamWritable.abort?.();
+          } catch {
+            // Ignora falha ao abortar stream
+          }
+        }
+        throw err;
+      }
+
       const {
         blob,
         manifest,
         skippedPdfs: omittedPdfs,
         skippedAssets: omittedAssets,
         usedFallbackCount: fallbackCount,
-      } = await buildBackupZipBlob({
-        settings: freshSettings,
-        collections: freshCollections,
-        books: freshBooks,
-        pageAnnotations: annotations,
-        links,
-        assets,
-        includePdfs,
-        signal: abortController.signal,
-        readPdfWithStatus: readPdfForBackupWithStatus,
-        onProgress: (label, cur, tot) => {
-          setProgressLabel(`${label} (${cur}/${tot})`);
-        },
-      });
+      } = buildResult;
 
       if (abortController.signal.aborted) {
+        if (streamWritable) {
+          try {
+            await streamWritable.abort?.();
+          } catch {
+            // Ignora
+          }
+        }
         setInfoMsg(
           'Exportação cancelada. Nenhum arquivo foi salvo e o registro do último backup não foi alterado.',
         );
         return;
       }
 
-      const dateTag = new Date().toISOString().slice(0, 10);
-      const fileName = `ktava-backup-${dateTag}.zip`;
-      const saveResult = await saveZipToDisk(blob, fileName);
+      let saveResult: { saved: boolean; method: 'picker' | 'download' };
+      if (streamWritable && usedPicker) {
+        await streamWritable.close();
+        saveResult = { saved: true, method: 'picker' };
+      } else {
+        saveResult = await saveZipToDisk(blob, fileName);
+      }
 
       if (!saveResult.saved) {
         setInfoMsg(

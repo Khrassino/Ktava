@@ -190,6 +190,7 @@ export interface RestoreExecutionPlan {
   linksToWrite: LinkRecord[];
   assetsToWrite: AssetRecord[];
   pdfsToWrite: Array<{ contentHash: string; buffer: ArrayBuffer }>;
+  replacedPdfHashes?: string[];
   settingsToWrite: AppSettings | null;
   summary: {
     addedBooks: number;
@@ -254,6 +255,7 @@ export async function buildBackupZipBlob(params: {
   assets: AssetRecord[];
   includePdfs: boolean;
   signal?: AbortSignal;
+  onChunk?: (chunk: Uint8Array) => Promise<void> | void;
   readPdfBuffer?: (book: BookRecord) => Promise<ArrayBuffer | null>;
   readPdfWithStatus?: (book: BookRecord) => Promise<BackupPdfLookupResult>;
   onProgress?: (label: string, current: number, total: number) => void;
@@ -273,6 +275,7 @@ export async function buildBackupZipBlob(params: {
     assets,
     includePdfs,
     signal,
+    onChunk,
     readPdfBuffer,
     readPdfWithStatus,
     onProgress,
@@ -464,10 +467,90 @@ export async function buildBackupZipBlob(params: {
 
   throwIfAborted(signal);
   onProgress?.('Compactando arquivo zip...', ++step, totalSteps);
-  const blob = await zip.generateAsync({
-    type: 'blob',
+
+  const chunks: BlobPart[] = [];
+  await new Promise<void>((resolve, reject) => {
+    let settled = false;
+    const helper = zip.generateInternalStream({
+      type: 'uint8array',
+      streamFiles: true,
+    });
+
+    const cleanup = () => {
+      signal?.removeEventListener('abort', handleAbort);
+    };
+
+    const fail = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      try {
+        helper.pause();
+      } catch {
+        // Ignora erro ao pausar stream já encerrado
+      }
+      cleanup();
+      reject(err);
+    };
+
+    const handleAbort = () => {
+      fail(
+        new DOMException(
+          'Exportação de backup cancelada pelo usuário.',
+          'AbortError',
+        ),
+      );
+    };
+
+    if (signal?.aborted) {
+      handleAbort();
+      return;
+    }
+    signal?.addEventListener('abort', handleAbort, { once: true });
+
+    helper
+      .on('data', (chunk: Uint8Array) => {
+        if (settled) return;
+        if (signal?.aborted) {
+          handleAbort();
+          return;
+        }
+        if (onChunk) {
+          helper.pause();
+          Promise.resolve(onChunk(chunk))
+            .then(() => {
+              if (settled) return;
+              if (signal?.aborted) {
+                handleAbort();
+                return;
+              }
+              helper.resume();
+            })
+            .catch(fail);
+        } else {
+          const copy = new Uint8Array(chunk.byteLength);
+          copy.set(chunk);
+          chunks.push(copy.buffer);
+        }
+      })
+      .on('error', fail)
+      .on('end', () => {
+        if (settled) return;
+        if (signal?.aborted) {
+          handleAbort();
+          return;
+        }
+        settled = true;
+        cleanup();
+        resolve();
+      });
+
+    helper.resume();
   });
+
   throwIfAborted(signal);
+  const blob = onChunk
+    ? new Blob([], { type: 'application/zip' })
+    : new Blob(chunks, { type: 'application/zip' });
 
   return { blob, manifest, skippedPdfs, skippedAssets, usedFallbackCount };
 }
@@ -551,6 +634,40 @@ function assertValidManifest(raw: unknown): BackupManifest {
   if (raw.skippedPdfs !== undefined && !Array.isArray(raw.skippedPdfs)) {
     throw new Error('Arquivo inválido: campo skippedPdfs inválido no manifest.json.');
   }
+  if (raw.skippedAssets !== undefined) {
+    if (!Array.isArray(raw.skippedAssets)) {
+      throw new Error('Arquivo inválido: campo skippedAssets inválido no manifest.json.');
+    }
+    for (let i = 0; i < raw.skippedAssets.length; i++) {
+      const item = raw.skippedAssets[i];
+      if (
+        !isPlainObject(item) ||
+        typeof item.id !== 'string' ||
+        !item.id.trim() ||
+        typeof item.mimeType !== 'string' ||
+        typeof item.message !== 'string'
+      ) {
+        throw new Error(
+          `Arquivo inválido: entrada ${i + 1} de skippedAssets malformada no manifest.json.`,
+        );
+      }
+    }
+  }
+  if (raw.integrityChecksums !== undefined) {
+    if (!isPlainObject(raw.integrityChecksums)) {
+      throw new Error(
+        'Arquivo inválido: campo integrityChecksums inválido no manifest.json.',
+      );
+    }
+    const sha256HexRe = /^[0-9a-f]{64}$/i;
+    for (const [key, value] of Object.entries(raw.integrityChecksums)) {
+      if (typeof value !== 'string' || !sha256HexRe.test(value.trim())) {
+        throw new Error(
+          `Arquivo inválido: valor de integrityChecksums inválido para "${key}" no manifest.json.`,
+        );
+      }
+    }
+  }
   return raw as unknown as BackupManifest;
 }
 
@@ -622,7 +739,7 @@ export async function parseBackupZipArchive(
     throw new Error('Arquivo inválido: data/collections.json deve ser uma lista.');
   }
   const collections: CollectionRecord[] = [];
-  const seenColIds = new Set<string>();
+  const colIndexById = new Map<string, number>();
   for (let i = 0; i < rawCollections.length; i++) {
     const item = rawCollections[i];
     if (!isPlainObject(item) || !isSafeIdentifier(item.id) || typeof item.name !== 'string') {
@@ -630,12 +747,21 @@ export async function parseBackupZipArchive(
         `Arquivo inválido: organizador malformado em data/collections.json (item ${i + 1}).`,
       );
     }
-    if (seenColIds.has(item.id)) {
-      warnings.push(`Organizador duplicado ignorado no backup: "${item.name}".`);
+    const rec = item as unknown as CollectionRecord;
+    const prevIdx = colIndexById.get(rec.id);
+    if (prevIdx !== undefined) {
+      const prevTs = typeof collections[prevIdx].createdAt === 'number' ? collections[prevIdx].createdAt : 0;
+      const nextTs = typeof rec.createdAt === 'number' ? rec.createdAt : 0;
+      if (nextTs > prevTs) {
+        collections[prevIdx] = rec;
+        warnings.push(`Organizador duplicado no backup: mantida a versão mais recente de "${rec.name}".`);
+      } else {
+        warnings.push(`Organizador duplicado ignorado no backup: "${rec.name}".`);
+      }
       continue;
     }
-    seenColIds.add(item.id);
-    collections.push(item as unknown as CollectionRecord);
+    colIndexById.set(rec.id, collections.length);
+    collections.push(rec);
   }
 
   const rawBooks = await readJson<unknown>('data/books.json', [], {
@@ -645,7 +771,8 @@ export async function parseBackupZipArchive(
     throw new Error('Arquivo inválido: data/books.json deve ser uma lista.');
   }
   const books: BookRecord[] = [];
-  const seenBookHashes = new Set<string>();
+  const bookIndexByHash = new Map<string, number>();
+  const bookTimestamp = (b: BookRecord) => Math.max(b.lastReadAt ?? 0, b.addedAt ?? 0);
   for (let i = 0; i < rawBooks.length; i++) {
     const item = rawBooks[i];
     if (
@@ -657,13 +784,21 @@ export async function parseBackupZipArchive(
         `Arquivo inválido: livro malformado em data/books.json (item ${i + 1}).`,
       );
     }
-    if (seenBookHashes.has(item.contentHash)) {
-      warnings.push(`Livro duplicado ignorado no backup: "${item.title}".`);
+    const rec = item as unknown as BookRecord;
+    const prevIdx = bookIndexByHash.get(rec.contentHash);
+    if (prevIdx !== undefined) {
+      if (bookTimestamp(rec) > bookTimestamp(books[prevIdx])) {
+        books[prevIdx] = rec;
+        warnings.push(`Livro duplicado no backup: mantida a versão mais recente de "${rec.title}".`);
+      } else {
+        warnings.push(`Livro duplicado ignorado no backup: "${rec.title}".`);
+      }
       continue;
     }
-    seenBookHashes.add(item.contentHash);
-    books.push(item as unknown as BookRecord);
+    bookIndexByHash.set(rec.contentHash, books.length);
+    books.push(rec);
   }
+  const seenBookHashes = new Set(bookIndexByHash.keys());
 
   const rawAnnotations = await readJson<unknown>('data/pageAnnotations.json', [], {
     warnIfMissing: true,
@@ -672,7 +807,7 @@ export async function parseBackupZipArchive(
     throw new Error('Arquivo inválido: data/pageAnnotations.json deve ser uma lista.');
   }
   const pageAnnotations: PageAnnotationRecord[] = [];
-  const seenAnnKeys = new Set<string>();
+  const annIndexByKey = new Map<string, number>();
   for (let i = 0; i < rawAnnotations.length; i++) {
     const item = rawAnnotations[i];
     if (
@@ -689,15 +824,26 @@ export async function parseBackupZipArchive(
         `Arquivo inválido: anotação malformada em data/pageAnnotations.json (item ${i + 1}).`,
       );
     }
-    const annKey = `${item.contentHash}::${item.pageNumber}`;
-    if (seenAnnKeys.has(annKey)) {
-      warnings.push(
-        `Anotação duplicada ignorada no backup (pág. ${item.pageNumber} de ${item.contentHash.slice(0, 8)}).`,
-      );
+    const rec = item as unknown as PageAnnotationRecord;
+    const annKey = `${rec.contentHash}::${rec.pageNumber}`;
+    const prevIdx = annIndexByKey.get(annKey);
+    if (prevIdx !== undefined) {
+      const prevTs = typeof pageAnnotations[prevIdx].updatedAt === 'number' ? pageAnnotations[prevIdx].updatedAt : 0;
+      const nextTs = typeof rec.updatedAt === 'number' ? rec.updatedAt : 0;
+      if (nextTs > prevTs) {
+        pageAnnotations[prevIdx] = rec;
+        warnings.push(
+          `Anotação duplicada no backup: mantida a versão mais recente (pág. ${rec.pageNumber} de ${rec.contentHash.slice(0, 8)}).`,
+        );
+      } else {
+        warnings.push(
+          `Anotação duplicada ignorada no backup (pág. ${rec.pageNumber} de ${rec.contentHash.slice(0, 8)}).`,
+        );
+      }
       continue;
     }
-    seenAnnKeys.add(annKey);
-    pageAnnotations.push(item as unknown as PageAnnotationRecord);
+    annIndexByKey.set(annKey, pageAnnotations.length);
+    pageAnnotations.push(rec);
   }
 
   const rawLinks = await readJson<unknown>('data/links.json', [], {
@@ -707,7 +853,8 @@ export async function parseBackupZipArchive(
     throw new Error('Arquivo inválido: data/links.json deve ser uma lista.');
   }
   const links: LinkRecord[] = [];
-  const seenLinkIds = new Set<string>();
+  const linkIndexById = new Map<string, number>();
+  const linkTimestamp = (l: LinkRecord) => Math.max(l.updatedAt ?? 0, l.createdAt ?? 0);
   for (let i = 0; i < rawLinks.length; i++) {
     const item = rawLinks[i];
     if (
@@ -724,12 +871,19 @@ export async function parseBackupZipArchive(
         `Arquivo inválido: ligação malformada em data/links.json (item ${i + 1}).`,
       );
     }
-    if (seenLinkIds.has(item.id)) {
-      warnings.push(`Ligação duplicada ignorada no backup: ${item.id}.`);
+    const rec = item as unknown as LinkRecord;
+    const prevIdx = linkIndexById.get(rec.id);
+    if (prevIdx !== undefined) {
+      if (linkTimestamp(rec) > linkTimestamp(links[prevIdx])) {
+        links[prevIdx] = rec;
+        warnings.push(`Ligação duplicada no backup: mantida a versão mais recente (${rec.id}).`);
+      } else {
+        warnings.push(`Ligação duplicada ignorada no backup: ${rec.id}.`);
+      }
       continue;
     }
-    seenLinkIds.add(item.id);
-    links.push(item as unknown as LinkRecord);
+    linkIndexById.set(rec.id, links.length);
+    links.push(rec);
   }
 
   const rawAssetMetas = await readJson<unknown>('data/assets.json', [], {
@@ -739,7 +893,7 @@ export async function parseBackupZipArchive(
     throw new Error('Arquivo inválido: data/assets.json deve ser uma lista.');
   }
   const assetMetas: SerializedAssetMeta[] = [];
-  const seenAssetIds = new Set<string>();
+  const assetIndexById = new Map<string, number>();
   for (let i = 0; i < rawAssetMetas.length; i++) {
     const item = rawAssetMetas[i];
     if (
@@ -752,12 +906,21 @@ export async function parseBackupZipArchive(
         `Arquivo inválido: metadado de imagem malformado em data/assets.json (item ${i + 1}).`,
       );
     }
-    if (seenAssetIds.has(item.id)) {
-      warnings.push(`Imagem duplicada ignorada no backup: ${item.id}.`);
+    const rec = item as unknown as SerializedAssetMeta;
+    const prevIdx = assetIndexById.get(rec.id);
+    if (prevIdx !== undefined) {
+      const prevTs = typeof assetMetas[prevIdx].createdAt === 'number' ? assetMetas[prevIdx].createdAt : 0;
+      const nextTs = typeof rec.createdAt === 'number' ? rec.createdAt : 0;
+      if (nextTs > prevTs) {
+        assetMetas[prevIdx] = rec;
+        warnings.push(`Imagem duplicada no backup: mantida a versão mais recente (${rec.id}).`);
+      } else {
+        warnings.push(`Imagem duplicada ignorada no backup: ${rec.id}.`);
+      }
       continue;
     }
-    seenAssetIds.add(item.id);
-    assetMetas.push(item as unknown as SerializedAssetMeta);
+    assetIndexById.set(rec.id, assetMetas.length);
+    assetMetas.push(rec);
   }
 
   // P3: verifica checksums SHA-256 dos JSONs se presentes no manifesto
@@ -796,6 +959,13 @@ export async function parseBackupZipArchive(
       continue;
     }
     const raw = await entry.async('uint8array');
+    if (raw.byteLength === 0) {
+      corruptAssets.push({ id: meta.id, entryPath: meta.entryPath });
+      warnings.push(
+        `Imagem/recorte vazio (0 bytes) ignorado no backup: ${meta.id}.`,
+      );
+      continue;
+    }
     const copy = new Uint8Array(raw.byteLength);
     copy.set(raw);
 
@@ -1395,10 +1565,15 @@ export function buildRestoreExecutionPlan(params: {
     backup.validation.invalidPdfs.map((item) => item.contentHash),
   );
   const pdfsToWrite: Array<{ contentHash: string; buffer: ArrayBuffer }> = [];
+  const replacedPdfHashes: string[] = [];
   for (const [hash, buffer] of Object.entries(backup.pdfBuffersByHash)) {
     if (invalidPdfHashes.has(hash)) continue;
-    if (!existingPdfHashes.has(hash) || strategyForBook(hash) === 'replace-existing') {
+    const isReplace = strategyForBook(hash) === 'replace-existing';
+    if (!existingPdfHashes.has(hash) || isReplace) {
       pdfsToWrite.push({ contentHash: hash, buffer });
+      if (isReplace) {
+        replacedPdfHashes.push(hash);
+      }
     }
   }
 
@@ -1409,6 +1584,7 @@ export function buildRestoreExecutionPlan(params: {
     linksToWrite,
     assetsToWrite,
     pdfsToWrite,
+    replacedPdfHashes,
     settingsToWrite:
       restoreSettings && backup.settings
         ? mergeRestoredAppSettings(backup.settings, existingSettings)
@@ -1452,9 +1628,10 @@ export function reconcileRestoredBookStorageModes(
 export interface PdfRollbackSnapshot {
   contentHash: string;
   hadOpfs: boolean;
-  prevOpfsBuffer: ArrayBuffer | null;
   hadIdb: boolean;
-  prevIdbBlob: Blob | null;
+  backupOpfsName?: string;
+  backupIdbKeyForOpfs?: string;
+  backupIdbKeyForIdb?: string;
 }
 
 export interface AtomicRestoreAdapter {
@@ -1462,14 +1639,22 @@ export interface AtomicRestoreAdapter {
   writePdf: (contentHash: string, buffer: ArrayBuffer) => Promise<PdfStorageMode>;
   rollbackPdf: (snapshot: PdfRollbackSnapshot) => Promise<void>;
   commitMetadata: (booksToWrite: BookRecord[]) => Promise<void>;
+  cleanupSnapshot?: (snapshot: PdfRollbackSnapshot) => Promise<void>;
+  cleanupStalePdfSources?: (
+    contentHash: string,
+    writtenMode: PdfStorageMode,
+    opts: { removeFileHandle: boolean },
+  ) => Promise<void>;
 }
 
 /**
  * Executa a restauração com defesa em profundidade:
  * 1. Verifica novamente o hash de todos os PDFs antes de gravar qualquer byte.
- * 2. Salva snapshots apenas dos PDFs locais que serão substituídos.
+ * 2. Salva snapshots leves (fora da RAM) apenas dos PDFs que serão substituídos.
  * 3. Persiste PDFs registrando o storageMode real ('opfs' ou 'idb').
  * 4. Comita metadados/anotações no IndexedDB; em falha, reverte os PDFs gravados.
+ * 5. Somente após o commit bem-sucedido, remove snapshots temporários e cópias
+ *    obsoletas em opfs/pdfBlobs/fileHandles.
  */
 export async function executeRestorePlanWithRollback(
   plan: RestoreExecutionPlan,
@@ -1487,9 +1672,10 @@ export async function executeRestorePlanWithRollback(
 
   const snapshots: PdfRollbackSnapshot[] = [];
   const actualModes = new Map<string, PdfStorageMode>();
+  const replacedSet = new Set(plan.replacedPdfHashes ?? []);
 
   try {
-    // 2. Grava PDFs guardando snapshot para rollback em caso de erro parcial.
+    // 2. Grava PDFs guardando apenas metadados de snapshot (sem manter buffers na RAM).
     for (const pdfItem of plan.pdfsToWrite) {
       const snap = await adapter.snapshotPdf(pdfItem.contentHash);
       snapshots.push(snap);
@@ -1506,7 +1692,6 @@ export async function executeRestorePlanWithRollback(
       actualModes,
     );
     await adapter.commitMetadata(reconciledBooks);
-    return actualModes;
   } catch (err) {
     // 4. Rollback best-effort em ordem inversa para restaurar estado anterior.
     let rollbackFailures = 0;
@@ -1526,6 +1711,30 @@ export async function executeRestorePlanWithRollback(
     }
     throw err;
   }
+
+  // 5. Commit confirmado: limpa snapshots temporários e cópias antigas redundantes/obsoletas.
+  if (adapter.cleanupSnapshot) {
+    for (const snap of snapshots) {
+      try {
+        await adapter.cleanupSnapshot(snap);
+      } catch {
+        // Limpeza de temporário é best-effort após sucesso do commit
+      }
+    }
+  }
+  if (adapter.cleanupStalePdfSources) {
+    for (const [contentHash, writtenMode] of actualModes.entries()) {
+      try {
+        await adapter.cleanupStalePdfSources(contentHash, writtenMode, {
+          removeFileHandle: replacedSet.has(contentHash),
+        });
+      } catch {
+        // Limpeza pós-commit é best-effort para não relatar erro em restauração já concluída
+      }
+    }
+  }
+
+  return actualModes;
 }
 
 export const BACKUP_REMINDER_INTERVAL_MS = 7 * 24 * 60 * 60 * 1000;

@@ -625,9 +625,7 @@ test('executeRestorePlanWithRollback aborts on invalid buffer and rolls back on 
           snapshotPdf: async (contentHash) => ({
             contentHash,
             hadOpfs: false,
-            prevOpfsBuffer: null,
             hadIdb: false,
-            prevIdbBlob: null,
           }),
           writePdf: async () => {
             wroteAnything = true;
@@ -645,6 +643,7 @@ test('executeRestorePlanWithRollback aborts on invalid buffer and rolls back on 
 
   // 2. Rollback quando commitMetadata falha: reverte PDF existente e remove PDF novo
   const fakeOpfs = new Map<string, ArrayBuffer>([[existingHash, validBytes.slice(0)]]);
+  const tempBackups = new Map<string, ArrayBuffer>();
   const rolledBack: PdfRollbackSnapshot[] = [];
   let committedBooks: BookRecord[] | null = null;
 
@@ -677,21 +676,25 @@ test('executeRestorePlanWithRollback aborts on invalid buffer and rolls back on 
           },
         },
         {
-          snapshotPdf: async (contentHash) => ({
-            contentHash,
-            hadOpfs: fakeOpfs.has(contentHash),
-            prevOpfsBuffer: fakeOpfs.get(contentHash)?.slice(0) ?? null,
-            hadIdb: false,
-            prevIdbBlob: null,
-          }),
+          snapshotPdf: async (contentHash) => {
+            const existing = fakeOpfs.get(contentHash);
+            if (existing) {
+              const tempName = `__rb_${contentHash}`;
+              tempBackups.set(tempName, existing.slice(0));
+              return { contentHash, hadOpfs: true, hadIdb: false, backupOpfsName: tempName };
+            }
+            return { contentHash, hadOpfs: false, hadIdb: false };
+          },
           writePdf: async (contentHash, buffer) => {
             fakeOpfs.set(contentHash, buffer);
             return contentHash === newHash ? 'idb' : 'opfs';
           },
           rollbackPdf: async (snapshot) => {
             rolledBack.push(snapshot);
-            if (snapshot.hadOpfs && snapshot.prevOpfsBuffer) {
-              fakeOpfs.set(snapshot.contentHash, snapshot.prevOpfsBuffer);
+            if (snapshot.hadOpfs && snapshot.backupOpfsName) {
+              const saved = tempBackups.get(snapshot.backupOpfsName);
+              if (saved) fakeOpfs.set(snapshot.contentHash, saved);
+              tempBackups.delete(snapshot.backupOpfsName);
             } else {
               fakeOpfs.delete(snapshot.contentHash);
             }
@@ -1116,11 +1119,11 @@ test('P3: parseBackupZipArchive deduplicates annotations/links and warns on orph
   assert.equal(parsed.links.length, 2);
   assert.equal(
     parsed.pageAnnotations.find((a) => a.contentHash === 'book-a')?.updatedAt,
-    1,
+    2,
   );
   assert.equal(
     parsed.links.find((l) => l.id === 'dup-link')?.updatedAt,
-    1,
+    2,
   );
   assert.ok(parsed.validation.warnings.some((w) => /duplicad/i.test(w)));
   assert.ok(
@@ -1313,9 +1316,8 @@ test('executeRestorePlanWithRollback surfaces warning when rollbackPdf fails', a
           snapshotPdf: async (contentHash) => ({
             contentHash,
             hadOpfs: true,
-            prevOpfsBuffer: bytes.slice(0),
             hadIdb: false,
-            prevIdbBlob: null,
+            backupOpfsName: `__rb_${contentHash}`,
           }),
           writePdf: async () => 'opfs',
           rollbackPdf: async () => {
@@ -1332,5 +1334,308 @@ test('executeRestorePlanWithRollback surfaces warning when rollbackPdf fails', a
       /1 arquivo\(s\) PDF não puderam ser revertidos automaticamente/.test(err.message),
   );
 });
+
+test('TDD #2a: streaming export delivers chunks and aborts mid-compression', async () => {
+  const settings = createDefaultAppSettings();
+  const pdf1 = new Uint8Array(64 * 1024).fill(65).buffer;
+  const pdf2 = new Uint8Array(64 * 1024).fill(66).buffer;
+  const h1 = await computeFileSha256(pdf1);
+  const h2 = await computeFileSha256(pdf2);
+  const ac = new AbortController();
+  let chunksSeen = 0;
+
+  await assert.rejects(
+    () =>
+      buildBackupZipBlob({
+        settings,
+        collections: [],
+        books: [makeBook(h1, 'Livro 1'), makeBook(h2, 'Livro 2')],
+        pageAnnotations: [],
+        links: [],
+        assets: [],
+        includePdfs: true,
+        signal: ac.signal,
+        readPdfWithStatus: async (b) => ({
+          buffer: b.contentHash === h1 ? pdf1.slice(0) : pdf2.slice(0),
+          reason: 'ok',
+        }),
+        // Streaming callback: abort right after the first compressed chunk arrives
+        onChunk: async () => {
+          chunksSeen++;
+          ac.abort();
+        },
+      } as Parameters<typeof buildBackupZipBlob>[0]),
+    (err: unknown) => err instanceof DOMException && err.name === 'AbortError',
+  );
+
+  assert.equal(chunksSeen, 1);
+});
+
+test('TDD #2b & #3: restore snapshots hold no PDF buffers in RAM and stale sources are cleaned only after commit succeeds', async () => {
+  const b1 = new TextEncoder().encode('%PDF-1.4 replace book one').buffer;
+  const b2 = new TextEncoder().encode('%PDF-1.4 keep recovery book two').buffer;
+  const h1 = await computeFileSha256(b1);
+  const h2 = await computeFileSha256(b2);
+
+  const plan = {
+    booksToWrite: [makeBook(h1, 'Livro 1')],
+    collectionsToWrite: [],
+    annotationsToWrite: [],
+    linksToWrite: [],
+    assetsToWrite: [],
+    pdfsToWrite: [
+      { contentHash: h1, buffer: b1.slice(0) },
+      { contentHash: h2, buffer: b2.slice(0) },
+    ],
+    replacedPdfHashes: [h1],
+    settingsToWrite: null,
+    summary: {
+      addedBooks: 0,
+      updatedBooks: 1,
+      updatedCollections: 0,
+      addedAnnotations: 0,
+      updatedAnnotations: 0,
+      addedLinks: 0,
+      updatedLinks: 0,
+      skippedConflictLinks: 0,
+      addedAssets: 0,
+      updatedAssets: 0,
+      restoredPdfs: 2,
+    },
+  };
+
+  // Case A: commit fails -> cleanupStalePdfSources MUST NOT run
+  const cleanedOnFail: Array<{ hash: string; mode: PdfStorageMode; removeFileHandle: boolean }> = [];
+  const snapshotsSeen: Array<Record<string, unknown>> = [];
+  await assert.rejects(
+    () =>
+      executeRestorePlanWithRollback(plan, {
+        snapshotPdf: async (contentHash) => {
+          const snap = { contentHash, hadOpfs: true, hadIdb: false } as PdfRollbackSnapshot;
+          snapshotsSeen.push(snap as unknown as Record<string, unknown>);
+          return snap;
+        },
+        writePdf: async () => 'opfs',
+        rollbackPdf: async () => {},
+        cleanupSnapshot: async () => {},
+        cleanupStalePdfSources: async (hash: string, mode: PdfStorageMode, opts?: { removeFileHandle?: boolean }) => {
+          cleanedOnFail.push({ hash, mode, removeFileHandle: Boolean(opts?.removeFileHandle) });
+        },
+        commitMetadata: async () => {
+          throw new Error('Commit failed');
+        },
+      } as Parameters<typeof executeRestorePlanWithRollback>[1]),
+    /Commit failed/,
+  );
+  assert.equal(cleanedOnFail.length, 0);
+  for (const snap of snapshotsSeen) {
+    assert.equal('prevOpfsBuffer' in snap, false);
+    assert.equal('prevIdbBlob' in snap, false);
+  }
+
+  // Case B: commit succeeds -> cleanupSnapshot and cleanupStalePdfSources run after commit
+  const order: string[] = [];
+  const cleanedOnSuccess: Array<{ hash: string; mode: PdfStorageMode; removeFileHandle: boolean }> = [];
+  await executeRestorePlanWithRollback(plan, {
+    snapshotPdf: async (contentHash) => ({
+      contentHash,
+      hadOpfs: true,
+      hadIdb: false,
+    }) as PdfRollbackSnapshot,
+    writePdf: async (hash) => (hash === h1 ? 'opfs' : 'idb'),
+    rollbackPdf: async () => {},
+    cleanupSnapshot: async (snap: PdfRollbackSnapshot) => {
+      order.push(`cleanupSnap:${snap.contentHash}`);
+    },
+    cleanupStalePdfSources: async (hash: string, mode: PdfStorageMode, opts?: { removeFileHandle?: boolean }) => {
+      order.push(`cleanupStale:${hash}`);
+      cleanedOnSuccess.push({ hash, mode, removeFileHandle: Boolean(opts?.removeFileHandle) });
+    },
+    commitMetadata: async () => {
+      order.push('commit');
+    },
+  } as Parameters<typeof executeRestorePlanWithRollback>[1]);
+
+  assert.equal(order[0], 'commit');
+  assert.deepEqual(cleanedOnSuccess, [
+    { hash: h1, mode: 'opfs', removeFileHandle: true },
+    { hash: h2, mode: 'idb', removeFileHandle: false },
+  ]);
+});
+
+test('TDD #4: assertValidManifest rejects malformed skippedAssets and integrityChecksums', async () => {
+  const makeZip = async (manifestOverride: Record<string, unknown>) => {
+    const zip = new JSZip();
+    zip.file(
+      'manifest.json',
+      JSON.stringify({
+        format: BACKUP_FORMAT_VERSION,
+        createdAt: Date.now(),
+        includesPdfs: false,
+        counts: {
+          books: 0,
+          collections: 0,
+          pageAnnotations: 0,
+          links: 0,
+          assets: 0,
+          pdfs: 0,
+        },
+        ...manifestOverride,
+      }),
+    );
+    zip.file('data/books.json', '[]');
+    zip.file('data/collections.json', '[]');
+    zip.file('data/pageAnnotations.json', '[]');
+    zip.file('data/links.json', '[]');
+    zip.file('data/assets.json', '[]');
+    return zip.generateAsync({ type: 'arraybuffer' });
+  };
+
+  await assert.rejects(
+    () => parseBackupZipArchive(makeZip({ skippedAssets: 'not-an-array' }) as unknown as ArrayBuffer),
+  );
+  await assert.rejects(
+    async () => parseBackupZipArchive(await makeZip({ skippedAssets: 'not-an-array' })),
+    /skippedAssets/i,
+  );
+  await assert.rejects(
+    async () => parseBackupZipArchive(await makeZip({ skippedAssets: [{ id: 123 }] })),
+    /skippedAssets/i,
+  );
+  await assert.rejects(
+    async () => parseBackupZipArchive(await makeZip({ integrityChecksums: ['bad'] })),
+    /integrityChecksums/i,
+  );
+  await assert.rejects(
+    async () =>
+      parseBackupZipArchive(
+        await makeZip({ integrityChecksums: { 'data/books.json': 'not-a-sha256' } }),
+      ),
+    /integrityChecksums/i,
+  );
+});
+
+test('TDD #5: 0-byte asset inside zip without checksum is discarded into corruptAssets', async () => {
+  const zip = new JSZip();
+  zip.file(
+    'manifest.json',
+    JSON.stringify({
+      format: BACKUP_FORMAT_VERSION,
+      createdAt: Date.now(),
+      includesPdfs: false,
+      counts: {
+        books: 0,
+        collections: 0,
+        pageAnnotations: 0,
+        links: 0,
+        assets: 1,
+        pdfs: 0,
+      },
+    }),
+  );
+  zip.file('data/books.json', '[]');
+  zip.file('data/collections.json', '[]');
+  zip.file('data/pageAnnotations.json', '[]');
+  zip.file('data/links.json', '[]');
+  zip.file(
+    'data/assets.json',
+    JSON.stringify([
+      {
+        id: 'empty-img',
+        mimeType: 'image/png',
+        width: 10,
+        height: 10,
+        createdAt: 1,
+        entryPath: 'assets/empty-img.png',
+      },
+    ]),
+  );
+  zip.file('assets/empty-img.png', new Uint8Array(0));
+
+  const parsed = await parseBackupZipArchive(await zip.generateAsync({ type: 'arraybuffer' }));
+  assert.equal(parsed.assets.length, 0);
+  assert.equal(parsed.validation.corruptAssets.length, 1);
+  assert.equal(parsed.validation.corruptAssets[0].id, 'empty-img');
+  assert.equal(parsed.validation.hasIssues, true);
+});
+
+test('TDD #6: duplicate records keep the newest entry by timestamp', async () => {
+  const zip = new JSZip();
+  const olderBook = { ...makeBook('book-dup', 'Título Antigo'), addedAt: 10, lastReadAt: 20 };
+  const newerBook = { ...makeBook('book-dup', 'Título Novo'), addedAt: 10, lastReadAt: 99 };
+
+  zip.file(
+    'manifest.json',
+    JSON.stringify({
+      format: BACKUP_FORMAT_VERSION,
+      createdAt: Date.now(),
+      includesPdfs: false,
+      counts: {
+        books: 1,
+        collections: 1,
+        pageAnnotations: 1,
+        links: 1,
+        assets: 1,
+        pdfs: 0,
+      },
+    }),
+  );
+  zip.file('data/books.json', JSON.stringify([olderBook, newerBook]));
+  zip.file(
+    'data/collections.json',
+    JSON.stringify([
+      { id: 'col-dup', name: 'Antigo', createdAt: 10 },
+      { id: 'col-dup', name: 'Novo', createdAt: 50 },
+    ]),
+  );
+  zip.file(
+    'data/pageAnnotations.json',
+    JSON.stringify([
+      { contentHash: 'book-dup', pageNumber: 1, strokes: [], blocks: [], pdfAnchors: [], updatedAt: 10 },
+      { contentHash: 'book-dup', pageNumber: 1, strokes: [], blocks: [], pdfAnchors: [], updatedAt: 80 },
+    ]),
+  );
+  zip.file(
+    'data/links.json',
+    JSON.stringify([
+      {
+        id: 'lnk-dup',
+        from: { bookHash: 'book-dup', pageNumber: 1, itemType: 'block', itemId: 'a' },
+        to: { bookHash: 'book-dup', pageNumber: 2, itemType: 'block', itemId: 'b' },
+        createdAt: 1,
+        updatedAt: 5,
+      },
+      {
+        id: 'lnk-dup',
+        from: { bookHash: 'book-dup', pageNumber: 1, itemType: 'block', itemId: 'a' },
+        to: { bookHash: 'book-dup', pageNumber: 2, itemType: 'block', itemId: 'b' },
+        createdAt: 1,
+        updatedAt: 42,
+      },
+    ]),
+  );
+  zip.file(
+    'data/assets.json',
+    JSON.stringify([
+      { id: 'ass-dup', mimeType: 'image/png', width: 10, height: 10, createdAt: 5, entryPath: 'assets/ass-old.png' },
+      { id: 'ass-dup', mimeType: 'image/png', width: 20, height: 20, createdAt: 50, entryPath: 'assets/ass-new.png' },
+    ]),
+  );
+  zip.file('assets/ass-old.png', new Uint8Array([1, 2, 3]));
+  zip.file('assets/ass-new.png', new Uint8Array([4, 5, 6, 7]));
+
+  const parsed = await parseBackupZipArchive(await zip.generateAsync({ type: 'arraybuffer' }));
+  assert.equal(parsed.books.length, 1);
+  assert.equal(parsed.books[0].title, 'Título Novo');
+  assert.equal(parsed.collections.length, 1);
+  assert.equal(parsed.collections[0].name, 'Novo');
+  assert.equal(parsed.pageAnnotations.length, 1);
+  assert.equal(parsed.pageAnnotations[0].updatedAt, 80);
+  assert.equal(parsed.links.length, 1);
+  assert.equal(parsed.links[0].updatedAt, 42);
+  assert.equal(parsed.assets.length, 1);
+  assert.equal(parsed.assets[0].width, 20);
+});
+
 
 

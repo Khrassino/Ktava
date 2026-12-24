@@ -218,3 +218,58 @@ export async function resolveVerifiedPdfFromSources<THandle = unknown>(params: {
     error: PDF_MISSING_MESSAGE,
   };
 }
+
+/**
+ * Filtra hashes candidatos no OPFS e IndexedDB mantendo apenas aqueles
+ * que possuem ao menos uma cópia local não vazia e com hash íntegro.
+ */
+export async function collectVerifiedExistingPdfHashes(params: {
+  opfsHashes: Iterable<string>;
+  idbHashes: Iterable<string>;
+  readOpfsBuffer: (contentHash: string) => Promise<ArrayBuffer | null>;
+  readIdbBuffer: (contentHash: string) => Promise<ArrayBuffer | null>;
+}): Promise<Set<string>> {
+  const { opfsHashes, idbHashes, readOpfsBuffer, readIdbBuffer } = params;
+  const opfsSet = new Set(opfsHashes);
+  const idbSet = new Set(idbHashes);
+  const allCandidates = new Set<string>([...opfsSet, ...idbSet]);
+  const verified = new Set<string>();
+
+  for (const hash of allCandidates) {
+    let ok = false;
+    if (opfsSet.has(hash)) {
+      try {
+        const buf = await readOpfsBuffer(hash);
+        if (buf && buf.byteLength > 0) {
+          const check = await verifyPdfContentHash(buf, hash);
+          if (check.ok) {
+            ok = true;
+          }
+        }
+      } catch {
+        // Segue para tentar cópia no IndexedDB
+      }
+    }
+
+    if (!ok && idbSet.has(hash)) {
+      try {
+        const buf = await readIdbBuffer(hash);
+        if (buf && buf.byteLength > 0) {
+          const check = await verifyPdfContentHash(buf, hash);
+          if (check.ok) {
+            ok = true;
+          }
+        }
+      } catch {
+        // Cópia inválida ou inacessível
+      }
+    }
+
+    if (ok) {
+      verified.add(hash);
+    }
+  }
+
+  return verified;
+}
+

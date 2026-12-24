@@ -5,7 +5,10 @@ import {
   computeFileSha256,
   computeLegacyFallbackHash,
 } from './hash';
-import { resolveVerifiedPdfFromSources } from './pdfIntegrity';
+import {
+  collectVerifiedExistingPdfHashes,
+  resolveVerifiedPdfFromSources,
+} from './pdfIntegrity';
 
 function bytesOf(text: string): ArrayBuffer {
   const encoded = new TextEncoder().encode(text);
@@ -186,3 +189,30 @@ test('returns missing when no storage source has the PDF', async () => {
   assert.equal(result.failureReason, 'missing');
   assert.equal(result.integrityMismatch, undefined);
 });
+
+test('collectVerifiedExistingPdfHashes excludes corrupted >0 byte PDFs and keeps valid ones', async () => {
+  const validOpfs = bytesOf('%PDF-1.4 valid opfs');
+  const validIdb = bytesOf('%PDF-1.4 valid idb');
+  const corrupted = bytesOf('%PDF-1.4 CORRUPTED NON EMPTY');
+  const hashValidOpfs = await computeFileSha256(validOpfs);
+  const hashCorruptedOpfsValidIdb = await computeFileSha256(validIdb);
+  const hashCorruptedOnly = await computeFileSha256(bytesOf('%PDF-1.4 expected missing'));
+
+  const verified = await collectVerifiedExistingPdfHashes({
+    opfsHashes: [hashValidOpfs, hashCorruptedOpfsValidIdb, hashCorruptedOnly],
+    idbHashes: [hashCorruptedOpfsValidIdb, hashCorruptedOnly],
+    readOpfsBuffer: async (hash) => {
+      if (hash === hashValidOpfs) return validOpfs;
+      return corrupted;
+    },
+    readIdbBuffer: async (hash) => {
+      if (hash === hashCorruptedOpfsValidIdb) return validIdb;
+      return corrupted;
+    },
+  });
+
+  assert.equal(verified.has(hashValidOpfs), true);
+  assert.equal(verified.has(hashCorruptedOpfsValidIdb), true);
+  assert.equal(verified.has(hashCorruptedOnly), false);
+});
+

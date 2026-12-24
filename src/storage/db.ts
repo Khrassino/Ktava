@@ -25,12 +25,15 @@ import {
 } from '../core/storageStats';
 import { extractSearchExcerpt } from '../core/textNormalization';
 import {
+  collectVerifiedExistingPdfHashes,
   resolveVerifiedPdfFromSources,
   type HandleReadOutcome,
   type PdfIntegrityFailureReason,
   type PdfStorageSource,
   type SkippedPdfSource,
 } from '../core/pdfIntegrity';
+
+const ROLLBACK_TEMP_PREFIX = '__ktava_rb_';
 
 const DB_NAME = 'ktava-db';
 const DB_VERSION = 2;
@@ -911,7 +914,7 @@ export async function readPdfBufferForBackup(
 }
 
 export async function getExistingPdfHashes(): Promise<Set<string>> {
-  const hashes = new Set<string>();
+  const opfsHashes: string[] = [];
   try {
     const dir = await getOpfsDir();
     if (dir) {
@@ -920,16 +923,10 @@ export async function getExistingPdfHashes(): Promise<Set<string>> {
       };
       if (typeof iterableDir.keys === 'function') {
         for await (const name of iterableDir.keys()) {
-          if (!name.endsWith('.pdf')) continue;
-          try {
-            const fh = await dir.getFileHandle(name);
-            const file = await fh.getFile();
-            if (file.size > 0) {
-              hashes.add(name.slice(0, -4));
-            }
-          } catch {
-            // Ignora arquivo inacessível ou removido durante a listagem
+          if (!name.endsWith('.pdf') || name.startsWith(ROLLBACK_TEMP_PREFIX)) {
+            continue;
           }
+          opfsHashes.push(name.slice(0, -4));
         }
       }
     }
@@ -937,22 +934,26 @@ export async function getExistingPdfHashes(): Promise<Set<string>> {
     // Ignora falha ao listar OPFS
   }
 
+  const idbHashes: string[] = [];
   try {
     const db = await openDb();
     const tx = db.transaction('pdfBlobs', 'readonly');
-    const records = await idbReq<Array<{ contentHash: string; blob: Blob }>>(
-      tx.objectStore('pdfBlobs').getAll(),
-    );
-    for (const rec of records ?? []) {
-      if (typeof rec?.contentHash === 'string' && rec.blob && rec.blob.size > 0) {
-        hashes.add(rec.contentHash);
+    const keys = await idbReq<IDBValidKey[]>(tx.objectStore('pdfBlobs').getAllKeys());
+    for (const key of keys ?? []) {
+      if (typeof key === 'string' && !key.startsWith(ROLLBACK_TEMP_PREFIX)) {
+        idbHashes.push(key);
       }
     }
   } catch {
     // Ignora
   }
 
-  return hashes;
+  return collectVerifiedExistingPdfHashes({
+    opfsHashes,
+    idbHashes,
+    readOpfsBuffer: (hash) => readPdfFromOpfs(hash),
+    readIdbBuffer: (hash) => readPdfFromIdb(hash),
+  });
 }
 
 export async function computeStorageOverviewReport(
@@ -984,6 +985,7 @@ export async function computeStorageOverviewReport(
     pdfBlobTx.objectStore('pdfBlobs').getAll(),
   );
   for (const rec of blobRecords ?? []) {
+    if (rec?.contentHash?.startsWith(ROLLBACK_TEMP_PREFIX)) continue;
     if (!pdfBytesByBook[rec.contentHash]) {
       pdfBytesByBook[rec.contentHash] = rec.blob?.size ?? 0;
     }
@@ -1195,7 +1197,85 @@ async function deletePdfFromIdb(contentHash: string): Promise<void> {
     tx.objectStore('pdfBlobs').delete(contentHash);
     await txDone(tx);
   } catch {
-    // Ignora falha ao remover registro no rollback
+    // Ignora falha ao remover registro no rollback/limpeza
+  }
+}
+
+async function deleteFileHandleForBook(contentHash: string): Promise<void> {
+  try {
+    const db = await openDb();
+    const tx = db.transaction('fileHandles', 'readwrite');
+    tx.objectStore('fileHandles').delete(contentHash);
+    await txDone(tx);
+  } catch {
+    // Ignora falha ao limpar handle obsoleto
+  }
+}
+
+async function saveTempPdfInOpfs(
+  tempName: string,
+  buffer: ArrayBuffer,
+): Promise<boolean> {
+  const dir = await getOpfsDir();
+  if (!dir) return false;
+  let writable: FileSystemWritableFileStream | null = null;
+  try {
+    const fh = await dir.getFileHandle(tempName, { create: true });
+    writable = await fh.createWritable();
+    await writable.write(buffer);
+    await writable.close();
+    writable = null;
+    return true;
+  } catch {
+    if (writable) {
+      try {
+        await writable.abort();
+      } catch {
+        // Ignora
+      }
+    }
+    try {
+      await dir.removeEntry(tempName);
+    } catch {
+      // Ignora
+    }
+    return false;
+  }
+}
+
+async function readTempPdfFromOpfs(tempName: string): Promise<ArrayBuffer | null> {
+  const dir = await getOpfsDir();
+  if (!dir) return null;
+  try {
+    const fh = await dir.getFileHandle(tempName);
+    const file = await fh.getFile();
+    return await file.arrayBuffer();
+  } catch {
+    return null;
+  }
+}
+
+async function deleteTempPdfFromOpfs(tempName: string): Promise<void> {
+  const dir = await getOpfsDir();
+  if (!dir) return;
+  try {
+    await dir.removeEntry(tempName);
+  } catch {
+    // Ignora se já removido
+  }
+}
+
+async function cleanupRollbackTempEntries(
+  snapshot: PdfRollbackSnapshot,
+): Promise<void> {
+  if (snapshot.backupOpfsName) {
+    await deleteTempPdfFromOpfs(snapshot.backupOpfsName);
+  }
+  if (snapshot.backupIdbKeyForOpfs) {
+    await deletePdfFromIdb(snapshot.backupIdbKeyForOpfs);
+  }
+  if (snapshot.backupIdbKeyForIdb) {
+    await deletePdfFromIdb(snapshot.backupIdbKeyForIdb);
   }
 }
 
@@ -1204,17 +1284,50 @@ export async function applyBackupRestorePlan(
 ): Promise<void> {
   await executeRestorePlanWithRollback(plan, {
     snapshotPdf: async (contentHash): Promise<PdfRollbackSnapshot> => {
-      const [prevOpfsBuffer, prevIdbBlob] = await Promise.all([
-        readPdfFromOpfs(contentHash),
-        readPdfBlobRecordFromIdb(contentHash),
-      ]);
-      return {
+      const snap: PdfRollbackSnapshot = {
         contentHash,
-        hadOpfs: prevOpfsBuffer !== null,
-        prevOpfsBuffer,
-        hadIdb: prevIdbBlob !== null,
-        prevIdbBlob,
+        hadOpfs: false,
+        hadIdb: false,
       };
+
+      const prevOpfsBuffer = await readPdfFromOpfs(contentHash);
+      if (prevOpfsBuffer && prevOpfsBuffer.byteLength > 0) {
+        snap.hadOpfs = true;
+        const tempOpfsName = `${ROLLBACK_TEMP_PREFIX}${contentHash}.pdf`;
+        const savedTempOpfs = await saveTempPdfInOpfs(
+          tempOpfsName,
+          prevOpfsBuffer,
+        );
+        if (savedTempOpfs) {
+          snap.backupOpfsName = tempOpfsName;
+        } else {
+          const tempIdbKey = `${ROLLBACK_TEMP_PREFIX}opfs__${contentHash}`;
+          const db = await openDb();
+          const tx = db.transaction('pdfBlobs', 'readwrite');
+          tx.objectStore('pdfBlobs').put({
+            contentHash: tempIdbKey,
+            blob: new Blob([prevOpfsBuffer], { type: 'application/pdf' }),
+          });
+          await txDone(tx);
+          snap.backupIdbKeyForOpfs = tempIdbKey;
+        }
+      }
+
+      const prevIdbBlob = await readPdfBlobRecordFromIdb(contentHash);
+      if (prevIdbBlob && prevIdbBlob.size > 0) {
+        snap.hadIdb = true;
+        const tempIdbKey = `${ROLLBACK_TEMP_PREFIX}idb__${contentHash}`;
+        const db = await openDb();
+        const tx = db.transaction('pdfBlobs', 'readwrite');
+        tx.objectStore('pdfBlobs').put({
+          contentHash: tempIdbKey,
+          blob: prevIdbBlob,
+        });
+        await txDone(tx);
+        snap.backupIdbKeyForIdb = tempIdbKey;
+      }
+
+      return snap;
     },
     writePdf: async (contentHash, buffer) =>
       storePdfBinaryOrHandle({
@@ -1223,48 +1336,72 @@ export async function applyBackupRestorePlan(
         fileHandle: null,
       }),
     rollbackPdf: async (snapshot) => {
-      if (
-        snapshot.hadOpfs &&
-        snapshot.prevOpfsBuffer &&
-        snapshot.prevOpfsBuffer.byteLength > 0
-      ) {
-        const restoredInOpfs = await savePdfToOpfs(
-          snapshot.contentHash,
-          snapshot.prevOpfsBuffer,
-        );
-        if (!restoredInOpfs) {
-          // Se o OPFS falhar no rollback, remove a entrada possivelmente alterada
-          // para não mascarar o fallback no IndexedDB (pdfBlobs).
-          await deletePdfFromOpfs(snapshot.contentHash);
-          const db = await openDb();
-          const tx = db.transaction('pdfBlobs', 'readwrite');
-          tx.objectStore('pdfBlobs').put({
-            contentHash: snapshot.contentHash,
-            blob: new Blob([snapshot.prevOpfsBuffer], {
-              type: 'application/pdf',
-            }),
-          });
-          await txDone(tx);
-          return;
-        }
-      } else {
-        await deletePdfFromOpfs(snapshot.contentHash);
-      }
+      try {
+        if (snapshot.hadOpfs) {
+          const prevOpfsBuffer = snapshot.backupOpfsName
+            ? await readTempPdfFromOpfs(snapshot.backupOpfsName)
+            : snapshot.backupIdbKeyForOpfs
+              ? await readPdfFromIdb(snapshot.backupIdbKeyForOpfs)
+              : null;
 
-      if (
-        snapshot.hadIdb &&
-        snapshot.prevIdbBlob &&
-        snapshot.prevIdbBlob.size > 0
-      ) {
-        const db = await openDb();
-        const tx = db.transaction('pdfBlobs', 'readwrite');
-        tx.objectStore('pdfBlobs').put({
-          contentHash: snapshot.contentHash,
-          blob: snapshot.prevIdbBlob,
-        });
-        await txDone(tx);
-      } else {
-        await deletePdfFromIdb(snapshot.contentHash);
+          if (prevOpfsBuffer && prevOpfsBuffer.byteLength > 0) {
+            const restoredInOpfs = await savePdfToOpfs(
+              snapshot.contentHash,
+              prevOpfsBuffer,
+            );
+            if (!restoredInOpfs) {
+              // Se o OPFS falhar no rollback, remove a entrada possivelmente alterada
+              // para não mascarar o fallback no IndexedDB (pdfBlobs).
+              await deletePdfFromOpfs(snapshot.contentHash);
+              const db = await openDb();
+              const tx = db.transaction('pdfBlobs', 'readwrite');
+              tx.objectStore('pdfBlobs').put({
+                contentHash: snapshot.contentHash,
+                blob: new Blob([prevOpfsBuffer], {
+                  type: 'application/pdf',
+                }),
+              });
+              await txDone(tx);
+              return;
+            }
+          } else {
+            await deletePdfFromOpfs(snapshot.contentHash);
+          }
+        } else {
+          await deletePdfFromOpfs(snapshot.contentHash);
+        }
+
+        if (snapshot.hadIdb && snapshot.backupIdbKeyForIdb) {
+          const prevIdbBlob = await readPdfBlobRecordFromIdb(
+            snapshot.backupIdbKeyForIdb,
+          );
+          if (prevIdbBlob && prevIdbBlob.size > 0) {
+            const db = await openDb();
+            const tx = db.transaction('pdfBlobs', 'readwrite');
+            tx.objectStore('pdfBlobs').put({
+              contentHash: snapshot.contentHash,
+              blob: prevIdbBlob,
+            });
+            await txDone(tx);
+          } else {
+            await deletePdfFromIdb(snapshot.contentHash);
+          }
+        } else {
+          await deletePdfFromIdb(snapshot.contentHash);
+        }
+      } finally {
+        await cleanupRollbackTempEntries(snapshot);
+      }
+    },
+    cleanupSnapshot: cleanupRollbackTempEntries,
+    cleanupStalePdfSources: async (contentHash, writtenMode, opts) => {
+      if (writtenMode === 'opfs') {
+        await deletePdfFromIdb(contentHash);
+      } else if (writtenMode === 'idb') {
+        await deletePdfFromOpfs(contentHash);
+      }
+      if (opts.removeFileHandle) {
+        await deleteFileHandleForBook(contentHash);
       }
     },
     commitMetadata: async (reconciledBooks) => {
@@ -1353,7 +1490,11 @@ export async function inspectLocalBackupReadiness(): Promise<LocalBackupReadines
       tx.objectStore('pdfBlobs').getAll(),
     );
     for (const r of records ?? []) {
-      if (r?.contentHash && r.blob?.size > 0) {
+      if (
+        r?.contentHash &&
+        !r.contentHash.startsWith(ROLLBACK_TEMP_PREFIX) &&
+        r.blob?.size > 0
+      ) {
         idbSizeByHash.set(r.contentHash, r.blob.size);
       }
     }
