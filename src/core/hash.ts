@@ -23,6 +23,16 @@ export async function computeFileSha256(buffer: ArrayBuffer): Promise<string> {
 }
 
 /**
+ * Confirma que os bytes ainda correspondem à identidade usada para indexar o PDF.
+ */
+export async function matchesFileSha256(
+  buffer: ArrayBuffer,
+  expectedHash: string,
+): Promise<boolean> {
+  return (await computeFileSha256(buffer)) === expectedHash;
+}
+
+/**
  * Verifica se uma página renderizada em canvas está visualmente em branco
  * (alta luminância uniforme / baixa variância), usada para pular capas vazias.
  */
