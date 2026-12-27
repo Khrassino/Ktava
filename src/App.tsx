@@ -29,6 +29,7 @@ import {
   selectReaderTab,
   swapStudyAndReferenceRoles,
 } from './core/session';
+import { getTabSyncChannel } from './core/tabSync';
 import { applyThemeTokensToRoot } from './core/themes';
 import { useOnlineStatus } from './hooks/useOnlineStatus';
 import { usePWAInstall } from './hooks/usePWAInstall';
@@ -36,9 +37,11 @@ import { searchIndexer } from './pdf/searchIndexer';
 import {
   deleteCollection,
   loadAllBooks,
+  loadBook,
   loadCollections,
   loadSettings,
   loadWorkspaceSession,
+  patchBook,
   removeBookFromLibrary,
   renameCollection,
   saveBook,
@@ -98,6 +101,8 @@ export default function App() {
   const sessionSaveTimerRef = useRef<number | null>(null);
   const bookSyncTimersRef = useRef<Map<string, number>>(new Map());
   const pendingImportVariantRef = useRef<NotebookVariant | null>(null);
+  const activeReaderFlushRef = useRef<(() => Promise<void>) | null>(null);
+  const [restoreEpoch, setRestoreEpoch] = useState(0);
 
   // Carrega biblioteca, coleções, configurações e sessão persistida do IndexedDB/localStorage
   useEffect(() => {
@@ -195,6 +200,36 @@ export default function App() {
     return () => {
       window.removeEventListener('pagehide', flushNow);
       document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [isLoaded]);
+
+  // Sincroniza alterações/remoções de livros vindas de outras abas via BroadcastChannel
+  useEffect(() => {
+    if (!isLoaded) return;
+    let active = true;
+    const unsubscribe = getTabSyncChannel().subscribe((msg) => {
+      if (msg.type === 'book-updated') {
+        void loadBook(msg.contentHash)
+          .then((fresh) => {
+            if (!active || !fresh) return;
+            setBooks((prev) => {
+              const exists = prev.some((b) => b.contentHash === fresh.contentHash);
+              return exists
+                ? prev.map((b) => (b.contentHash === fresh.contentHash ? fresh : b))
+                : [fresh, ...prev];
+            });
+          })
+          .catch(() => {
+            // Ignora falha transitória de recarga entre abas
+          });
+      } else if (msg.type === 'book-removed') {
+        setBooks((prev) => prev.filter((b) => b.contentHash !== msg.contentHash));
+        setSession((prev) => closeTabsForRemovedBook(prev, msg.contentHash));
+      }
+    });
+    return () => {
+      active = false;
+      unsubscribe();
     };
   }, [isLoaded]);
 
@@ -355,20 +390,41 @@ export default function App() {
     };
   }, [processImports]);
 
+  const handlePatchBook = useCallback(
+    async (
+      contentHash: string,
+      updater: (current: BookRecord) => BookRecord,
+    ): Promise<BookRecord | null> => {
+      const updated = await patchBook(contentHash, updater);
+      if (!updated) return null;
+      setBooks((prev) =>
+        prev.map((b) => (b.contentHash === contentHash ? updated : b)),
+      );
+      getTabSyncChannel().post({ type: 'book-updated', contentHash });
+      return updated;
+    },
+    [],
+  );
+
   const handleOpenBook = useCallback(
     (book: BookRecord, initialPage?: number) => {
-      const updated: BookRecord = {
+      const now = Date.now();
+      const optimistic: BookRecord = {
         ...book,
-        lastReadAt: Date.now(),
+        lastReadAt: now,
         openCount: book.openCount + 1,
       };
       setBooks((prev) =>
-        prev.map((b) => (b.contentHash === book.contentHash ? updated : b)),
+        prev.map((b) => (b.contentHash === book.contentHash ? optimistic : b)),
       );
-      void saveBook(updated);
-      setSession((prev) => openBookInStudy(prev, updated, initialPage));
+      void handlePatchBook(book.contentHash, (curr) => ({
+        ...curr,
+        lastReadAt: now,
+        openCount: curr.openCount + 1,
+      }));
+      setSession((prev) => openBookInStudy(prev, optimistic, initialPage));
     },
-    [],
+    [handlePatchBook],
   );
 
   const handleSelectTab = useCallback((tabId: string) => {
@@ -494,33 +550,54 @@ export default function App() {
     }));
   }, []);
 
-  const handleToggleFavorite = useCallback((book: BookRecord) => {
-    const updated = { ...book, isFavorite: !book.isFavorite };
-    setBooks((prev) =>
-      prev.map((b) => (b.contentHash === book.contentHash ? updated : b)),
-    );
-    void saveBook(updated);
-  }, []);
+  const handleToggleFavorite = useCallback(
+    (book: BookRecord) => {
+      const nextFav = !book.isFavorite;
+      setBooks((prev) =>
+        prev.map((b) =>
+          b.contentHash === book.contentHash ? { ...b, isFavorite: nextFav } : b,
+        ),
+      );
+      void handlePatchBook(book.contentHash, (curr) => ({
+        ...curr,
+        isFavorite: nextFav,
+      }));
+    },
+    [handlePatchBook],
+  );
 
-  const handleTogglePin = useCallback((book: BookRecord) => {
-    const updated = { ...book, isPinned: !book.isPinned };
-    setBooks((prev) =>
-      prev.map((b) => (b.contentHash === book.contentHash ? updated : b)),
-    );
-    void saveBook(updated);
-  }, []);
+  const handleTogglePin = useCallback(
+    (book: BookRecord) => {
+      const nextPin = !book.isPinned;
+      setBooks((prev) =>
+        prev.map((b) =>
+          b.contentHash === book.contentHash ? { ...b, isPinned: nextPin } : b,
+        ),
+      );
+      void handlePatchBook(book.contentHash, (curr) => ({
+        ...curr,
+        isPinned: nextPin,
+      }));
+    },
+    [handlePatchBook],
+  );
 
   const handleSaveBook = useCallback(async (updated: BookRecord) => {
     setBooks((prev) =>
       prev.map((b) => (b.contentHash === updated.contentHash ? updated : b)),
     );
     await saveBook(updated);
+    getTabSyncChannel().post({
+      type: 'book-updated',
+      contentHash: updated.contentHash,
+    });
   }, []);
 
   const handleRemoveBook = useCallback(async (contentHash: string) => {
     await removeBookFromLibrary(contentHash);
     setBooks((prev) => prev.filter((b) => b.contentHash !== contentHash));
     setSession((prev) => closeTabsForRemovedBook(prev, contentHash));
+    getTabSyncChannel().post({ type: 'book-removed', contentHash });
   }, []);
 
   const handleCreateCollection = useCallback(
@@ -651,18 +728,23 @@ export default function App() {
       }
       const timer = window.setTimeout(() => {
         bookSyncTimersRef.current.delete(hash);
+        const now = Date.now();
         setBooks((prev) =>
-          prev.map((b) => {
-            if (b.contentHash !== hash) return b;
-            const updated = { ...b, readingState, lastReadAt: Date.now() };
-            void saveBook(updated);
-            return updated;
-          }),
+          prev.map((b) =>
+            b.contentHash === hash
+              ? { ...b, readingState, lastReadAt: now }
+              : b,
+          ),
         );
+        void handlePatchBook(hash, (curr) => ({
+          ...curr,
+          readingState,
+          lastReadAt: now,
+        }));
       }, 450);
       bookSyncTimersRef.current.set(hash, timer);
     },
-    [],
+    [handlePatchBook],
   );
 
   const handleCopyRecoveryReport = useCallback(async () => {
@@ -689,6 +771,7 @@ export default function App() {
     setCollections(reloadedCols);
     setSettings(reloadedSettings);
     setSession((prev) => normalizeWorkspaceSession(prev, reloadedBooks));
+    setRestoreEpoch((n) => n + 1);
     await searchIndexer.refreshBookStats(reloadedBooks);
     searchIndexer.enqueueBooks(reloadedBooks, null);
   }, []);
@@ -759,6 +842,7 @@ export default function App() {
           onBackToLibrary={handleBackToLibrary}
         >
           <ReaderView
+            key={restoreEpoch}
             books={books}
             session={session}
             settings={settings}
@@ -776,9 +860,13 @@ export default function App() {
             onUpdateTabReadingState={handleUpdateTabReadingState}
             onUpdateSettings={handleUpdateSettings}
             onUpdateBook={handleSaveBook}
+            onPatchBook={handlePatchBook}
             onOpenSettings={() => setIsSettingsOpen(true)}
             onOpenPenTest={() => setIsPenTestOpen(true)}
             onReimportRequest={() => void handleOpenNativePicker()}
+            onRegisterFlushHandler={(fn) => {
+              activeReaderFlushRef.current = fn;
+            }}
           />
         </ErrorBoundary>
       ) : (
@@ -906,6 +994,9 @@ export default function App() {
         books={books}
         collections={collections}
         settings={settings}
+        onBeforeAction={async () => {
+          await activeReaderFlushRef.current?.();
+        }}
         onClose={() => setBackupModalTab(null)}
         onBackupCompleted={async (info) => {
           const fresh = await loadSettings();
@@ -938,6 +1029,7 @@ export default function App() {
           collections={collections}
           onClose={() => setEditingBook(null)}
           onSaveBook={handleSaveBook}
+          onPatchBook={handlePatchBook}
           onCreateCollection={handleCreateCollection}
           onRemoveBook={handleRemoveBook}
           onExportBook={(b) => setExportingBook(b)}

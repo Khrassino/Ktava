@@ -120,6 +120,7 @@ interface BackupRestoreModalProps {
   books: BookRecord[];
   collections: CollectionRecord[];
   settings: AppSettings;
+  onBeforeAction?: () => Promise<void>;
   onClose: () => void;
   onBackupCompleted: (info: BackupCompletedInfo) => void | Promise<void>;
   onRestoreApplied: () => Promise<void>;
@@ -131,6 +132,7 @@ export const BackupRestoreModal: React.FC<BackupRestoreModalProps> = ({
   books,
   collections,
   settings,
+  onBeforeAction,
   onClose,
   onBackupCompleted,
   onRestoreApplied,
@@ -241,6 +243,7 @@ export const BackupRestoreModal: React.FC<BackupRestoreModalProps> = ({
     setSkippedAssets([]);
     setUsedFallbackCount(0);
     try {
+      await onBeforeAction?.();
       // P1: lê todos os registros frescos do IndexedDB para evitar snapshot misto com props
       const [
         freshBooks,
@@ -506,6 +509,7 @@ export const BackupRestoreModal: React.FC<BackupRestoreModalProps> = ({
     setProgressLabel('Aplicando restauração...');
 
     try {
+      await onBeforeAction?.();
       const [
         existingBooks,
         existingCols,

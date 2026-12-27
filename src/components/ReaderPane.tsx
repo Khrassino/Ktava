@@ -28,6 +28,19 @@ import {
 } from 'lucide-react';
 import { getAutoSaveIntervalMs, type BandLayout } from '../core/annotations';
 import {
+  collectAssetIdsFromBlocks,
+  mergeUniqueLinks,
+} from '../core/annotationIntegrity';
+import {
+  mergeLoadedPages,
+  nextLogicalTimestamp,
+  PageAnnotationSyncQueue,
+} from '../core/annotationSync';
+import {
+  getTabSyncChannel,
+  shouldApplyExternalPageUpdate,
+} from '../core/tabSync';
+import {
   bandPxRectToZoneRect,
   endpointsEqual,
   removeLinksForEndpoint,
@@ -55,12 +68,17 @@ import {
   type FocalPointAnchor,
 } from '../core/zoom';
 import {
+  deleteAsset,
+  deleteUnreferencedAssets,
   loadAsset,
   loadBookSearchIndex,
+  loadLinksForBook,
   loadPageAnnotation,
   loadPdfBuffer,
   saveAsset,
-  savePageAnnotation,
+  savePageAnnotationWithAsset,
+  savePageAnnotationWithLinks,
+  savePageAnnotationWithStatus,
   saveSearchIndexPages,
 } from '../storage/db';
 import {
@@ -147,6 +165,7 @@ export interface PaneToolbarState {
   canRedo: boolean;
   hasSelection: boolean;
   hasUnsavedChanges: boolean;
+  saveStatus: 'saved' | 'pending' | 'saving' | 'error';
   lastSavedAt: number | null;
   outlineOpen: boolean;
   searchOpen: boolean;
@@ -193,6 +212,9 @@ export interface ReaderPaneHandle {
   }) => void;
   saveNow: () => Promise<void>;
   flushPendingEdits: () => Promise<void>;
+  hasDirtyPages: (bookHash: string, pageNumbers: number[]) => boolean;
+  createPdfAnchor: (pageNumber: number, anchor: PdfAnchorRecord) => void;
+  applyExternalPageAnnotation: (record: PageAnnotationRecord) => void;
   receiveClipFromReference: (payload: ClipToStudyPayload) => Promise<void>;
   undo: () => void;
   redo: () => void;
@@ -245,6 +267,7 @@ interface ReaderPaneProps {
   ) => void;
   onDeleteLink: (linkId: string) => void;
   onApplyLinkDelta: (added: LinkRecord[], removed: LinkRecord[]) => void;
+  onLinksAtomicallyDeleted?: (removed: LinkRecord[]) => void;
   onStartLinkDrag: (
     endpoint: LinkEndpoint,
     side: ConnectionSide,
@@ -255,8 +278,16 @@ interface ReaderPaneProps {
   onHoverLinkTarget: (endpoint: LinkEndpoint | null) => void;
   onJumpToEndpoint: (endpoint: LinkEndpoint) => void;
   onOpenInNewTab?: (endpoint: LinkEndpoint) => void;
-  onCreateLinkFromItem?: (endpoint: LinkEndpoint, previewText: string) => void;
-  onPickLinkTarget?: (endpoint: LinkEndpoint, previewText: string) => void;
+  onCreateLinkFromItem?: (
+    endpoint: LinkEndpoint,
+    previewText: string,
+    pendingAnchor?: PdfAnchorRecord,
+  ) => void;
+  onPickLinkTarget?: (
+    endpoint: LinkEndpoint,
+    previewText: string,
+    pendingAnchor?: PdfAnchorRecord,
+  ) => void;
   onCancelLinkCreation?: () => void;
   onSendClipToStudy?: (payload: ClipToStudyPayload) => Promise<void> | void;
   onFlushWorkspaceLinks: () => Promise<void>;
@@ -267,7 +298,17 @@ interface ReaderPaneProps {
   onToggleReferenceAnnotations?: () => void;
   onReturnPreviousReference?: () => void;
   onCloseReferencePane?: () => void;
+  onPageAnnotationMutated?: (record: PageAnnotationRecord) => void;
+  onCreateAnchorOnPeerBook?: (
+    bookHash: string,
+    pageNumber: number,
+    anchor: PdfAnchorRecord,
+  ) => boolean;
   onUpdateBook?: (updated: BookRecord) => Promise<void> | void;
+  onPatchBook?: (
+    contentHash: string,
+    updater: (current: BookRecord) => BookRecord,
+  ) => Promise<BookRecord | null>;
 }
 
 function makeLocalId(prefix: string): string {
@@ -328,6 +369,7 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
       onUpdateLink,
       onDeleteLink,
       onApplyLinkDelta,
+      onLinksAtomicallyDeleted,
       onStartLinkDrag,
       onCancelLinkDrag,
       onHoverLinkTarget,
@@ -345,7 +387,10 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
       onToggleReferenceAnnotations,
       onReturnPreviousReference,
       onCloseReferencePane,
+      onPageAnnotationMutated,
+      onCreateAnchorOnPeerBook,
       onUpdateBook,
+      onPatchBook,
     },
     ref,
   ) => {
@@ -428,7 +473,15 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
     const [undoStack, setUndoStack] = useState<HistoryEntry[]>([]);
     const [redoStack, setRedoStack] = useState<HistoryEntry[]>([]);
     const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
+    const [isSavingAnnotations, setIsSavingAnnotations] = useState(false);
+    const [saveErrorMessage, setSaveErrorMessage] = useState<string | null>(null);
     const [lastSavedAt, setLastSavedAt] = useState<number | null>(null);
+    const [failedLoadPages, setFailedLoadPages] = useState<number[]>([]);
+    const [externalConflictPages, setExternalConflictPages] = useState<number[]>([]);
+    const [retryLoadToken, setRetryLoadToken] = useState(0);
+
+    const activeBookHashRef = useRef(book.contentHash);
+    activeBookHashRef.current = book.contentHash;
 
     const scrollContainerRef = useRef<HTMLDivElement | null>(null);
     const pagesStageRef = useRef<HTMLDivElement | null>(null);
@@ -445,9 +498,21 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
     const pageAnnotationsRef = useRef<Record<number, PageAnnotationRecord>>({});
     const bookLinksRef = useRef<LinkRecord[]>(bookLinks);
     bookLinksRef.current = bookLinks;
-    const dirtyPagesRef = useRef<Set<number>>(new Set());
+    const pageSyncQueueRef = useRef<PageAnnotationSyncQueue>(
+      new PageAnnotationSyncQueue(),
+    );
+    const failedLoadPagesRef = useRef<Set<number>>(new Set());
+    const hasDirtyWorkspaceLinksRef = useRef(hasDirtyWorkspaceLinks);
+    hasDirtyWorkspaceLinksRef.current = hasDirtyWorkspaceLinks;
+    const onFlushWorkspaceLinksRef = useRef(onFlushWorkspaceLinks);
+    onFlushWorkspaceLinksRef.current = onFlushWorkspaceLinks;
     const assetUrlsRef = useRef<Record<string, string>>({});
     const loadingAssetsRef = useRef<Set<string>>(new Set());
+    const pendingGcAssetIdsRef = useRef<Set<string>>(new Set());
+    const undoStackRef = useRef<HistoryEntry[]>(undoStack);
+    undoStackRef.current = undoStack;
+    const redoStackRef = useRef<HistoryEntry[]>(redoStack);
+    redoStackRef.current = redoStack;
     const originHighlightTimerRef = useRef<number | null>(null);
     const targetPulseTimerRef = useRef<number | null>(null);
     const pendingFocusEndpointRef = useRef<LinkEndpoint | null>(null);
@@ -487,10 +552,13 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
       setIsClipToStudyActive(false);
     }, [tabId]);
 
-    // Limpa caches de página/assets apenas quando o livro (contentHash) muda
+    // Limpa caches de página/assets apenas quando o livro (contentHash) muda.
+    // Não limpa a fila dirty aqui: snapshots do livro anterior permanecem seguros
+    // dentro de pageSyncQueueRef até o flush concluir.
     useEffect(() => {
       pageAnnotationsRef.current = {};
-      dirtyPagesRef.current.clear();
+      failedLoadPagesRef.current.clear();
+      setFailedLoadPages([]);
       loadingAssetsRef.current.clear();
       for (const url of Object.values(assetUrlsRef.current)) {
         URL.revokeObjectURL(url);
@@ -499,9 +567,43 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
       setAssetUrls({});
       setPageAnnotations({});
       setPdfOutline([]);
+      undoStackRef.current = [];
+      redoStackRef.current = [];
       setUndoStack([]);
       setRedoStack([]);
-      setHasUnsavedChanges(false);
+      setSaveErrorMessage(null);
+      setExternalConflictPages([]);
+      setIsSavingAnnotations(false);
+      setHasUnsavedChanges(
+        pageSyncQueueRef.current.hasDirtyForBook(book.contentHash),
+      );
+      const activeHash = book.contentHash;
+      return () => {
+        if (pendingGcAssetIdsRef.current.size === 0) return;
+        const candidates = Array.from(pendingGcAssetIdsRef.current);
+        pendingGcAssetIdsRef.current.clear();
+        // Só remove assets órfãos DEPOIS que o flush do livro anterior terminar sem pendências,
+        // impedindo que uma página restaurada via Undo perca seu AssetRecord.
+        void pageSyncQueueRef.current
+          .flush(activeHash, savePageAnnotationWithStatus)
+          .then((flushRes) => {
+            if (
+              flushRes.failedPages.length > 0 ||
+              flushRes.remainingDirtyPages.length > 0
+            ) {
+              for (const id of candidates) {
+                pendingGcAssetIdsRef.current.add(id);
+              }
+              return;
+            }
+            return deleteUnreferencedAssets(candidates, new Set());
+          })
+          .catch(() => {
+            for (const id of candidates) {
+              pendingGcAssetIdsRef.current.add(id);
+            }
+          });
+      };
     }, [book.contentHash]);
 
     // Ao trocar de papel (ESTUDO <-> CONSULTA) no mesmo slot, limpa seleções transitórias e encerra modo de recorte da CONSULTA
@@ -853,25 +955,55 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
       const bookHash = book.contentHash;
 
       (async () => {
-        const loaded: Record<number, PageAnnotationRecord> = {};
+        const pagesToLoad: number[] = [];
         for (let p = start; p <= end; p++) {
-          if (pageAnnotationsRef.current[p]) continue;
-          try {
-            const rec = await loadPageAnnotation(bookHash, p);
-            loaded[p] = rec;
-          } catch {
-            loaded[p] = createEmptyPageAnnotation(bookHash, p);
+          if (!pageAnnotationsRef.current[p]) {
+            pagesToLoad.push(p);
           }
         }
+        const loaded: Record<number, PageAnnotationRecord> = {};
+        let failedChanged = false;
+        if (pagesToLoad.length > 0) {
+          await Promise.all(
+            pagesToLoad.map(async (p) => {
+              try {
+                const rec = await loadPageAnnotation(bookHash, p);
+                loaded[p] = rec;
+                if (failedLoadPagesRef.current.delete(p)) {
+                  failedChanged = true;
+                }
+              } catch (err) {
+                if (!failedLoadPagesRef.current.has(p)) {
+                  failedLoadPagesRef.current.add(p);
+                  failedChanged = true;
+                }
+                recordDiagnostic(
+                  'storage-error',
+                  `Falha ao carregar anotações da página ${p}. Edição bloqueada para evitar sobrescrita.`,
+                  {
+                    stack: err instanceof Error ? err.stack : undefined,
+                    context: { contentHash: bookHash, pageNumber: p },
+                  },
+                );
+              }
+            }),
+          );
+        }
         if (cancelled) return;
+        if (failedChanged) {
+          setFailedLoadPages(
+            Array.from(failedLoadPagesRef.current).sort((a, b) => a - b),
+          );
+        }
 
+        const dirtyPages = pageSyncQueueRef.current.getDirtyPageNumbers(bookHash);
         const nextCache: Record<number, PageAnnotationRecord> = {};
         let didEvict = false;
         for (const [keyStr, val] of Object.entries(pageAnnotationsRef.current)) {
           const pNum = Number(keyStr);
           if (
             Math.abs(pNum - readingState.currentPage) <= 8 ||
-            dirtyPagesRef.current.has(pNum)
+            dirtyPages.has(pNum)
           ) {
             nextCache[pNum] = val;
           } else {
@@ -879,9 +1011,13 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
           }
         }
 
-        const hasNew = Object.keys(loaded).length > 0;
-        if (hasNew || didEvict) {
-          const merged = { ...nextCache, ...loaded };
+        const { merged, addedAny } = mergeLoadedPages(
+          nextCache,
+          loaded,
+          dirtyPages,
+          failedLoadPagesRef.current,
+        );
+        if (addedAny || didEvict) {
           pageAnnotationsRef.current = merged;
           setPageAnnotations(merged);
 
@@ -913,7 +1049,14 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
       return () => {
         cancelled = true;
       };
-    }, [loadStatus, pdfDoc, book.contentHash, readingState.currentPage, totalPages]);
+    }, [
+      loadStatus,
+      pdfDoc,
+      book.contentHash,
+      readingState.currentPage,
+      totalPages,
+      retryLoadToken,
+    ]);
 
     // Carrega ObjectURLs de imagens recortadas/coladas
     useEffect(() => {
@@ -964,38 +1107,75 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
       };
     }, [pageAnnotations]);
 
-    const flushPendingAnnotationSaves = useCallback(
-      async (bookHash: string) => {
-        if (saveTimerRef.current !== null) {
-          window.clearTimeout(saveTimerRef.current);
-          saveTimerRef.current = null;
-        }
-        const pages = Array.from(dirtyPagesRef.current);
-        if (pages.length === 0 && !hasDirtyWorkspaceLinks) {
-          setHasUnsavedChanges(false);
+    const flushPendingAnnotationSaves = useCallback(async (bookHash: string) => {
+      if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+      const hasDirtyPages = pageSyncQueueRef.current.hasDirtyForBook(bookHash);
+      if (!hasDirtyPages && !hasDirtyWorkspaceLinksRef.current) {
+        setHasUnsavedChanges(false);
+        return;
+      }
+      setIsSavingAnnotations(true);
+      try {
+        const [pageResult] = await Promise.all([
+          pageSyncQueueRef.current.flush(bookHash, savePageAnnotationWithStatus),
+          onFlushWorkspaceLinksRef.current(),
+        ]);
+
+        if (pageResult.failedPages.length > 0) {
+          const msg = `Falha ao salvar anotações da(s) página(s) ${pageResult.failedPages.join(', ')}.`;
+          recordDiagnostic('storage-error', msg, {
+            stack:
+              pageResult.error instanceof Error
+                ? pageResult.error.stack
+                : undefined,
+            context: {
+              contentHash: bookHash,
+              failedCount: pageResult.failedPages.length,
+            },
+          });
+          setSaveErrorMessage(msg);
+          setHasUnsavedChanges(true);
           return;
         }
-        try {
-          await Promise.all([
-            ...pages.map((p) => {
-              const rec = pageAnnotationsRef.current[p];
-              if (!rec || rec.contentHash !== bookHash) return Promise.resolve();
-              return savePageAnnotation(rec);
-            }),
-            onFlushWorkspaceLinks(),
-          ]);
-          for (const p of pages) {
-            dirtyPagesRef.current.delete(p);
-          }
+
+        setSaveErrorMessage(null);
+        if (pageResult.savedRecords.length > 0) {
           setLastSavedAt(Date.now());
-        } finally {
-          if (dirtyPagesRef.current.size === 0) {
-            setHasUnsavedChanges(false);
+          const syncChannel = getTabSyncChannel();
+          for (const rec of pageResult.savedRecords) {
+            syncChannel.post({
+              type: 'page-annotation-saved',
+              contentHash: bookHash,
+              pageNumber: rec.pageNumber,
+              updatedAt: rec.updatedAt,
+            });
           }
         }
-      },
-      [hasDirtyWorkspaceLinks, onFlushWorkspaceLinks],
-    );
+
+        const stillDirty = pageSyncQueueRef.current.hasDirtyForBook(bookHash);
+        setHasUnsavedChanges(stillDirty);
+        if (stillDirty && saveTimerRef.current === null) {
+          const delayMs = getAutoSaveIntervalMs(autoSaveIntervalRef.current);
+          saveTimerRef.current = window.setTimeout(() => {
+            saveTimerRef.current = null;
+            void flushPendingAnnotationSaves(bookHash);
+          }, delayMs);
+        }
+      } catch (err) {
+        const msg = 'Falha ao concluir salvamento de anotações ou ligações.';
+        recordDiagnostic('storage-error', msg, {
+          stack: err instanceof Error ? err.stack : undefined,
+          context: { contentHash: bookHash },
+        });
+        setSaveErrorMessage(msg);
+        setHasUnsavedChanges(true);
+      } finally {
+        setIsSavingAnnotations(false);
+      }
+    }, []);
 
     const scheduleDirtySave = useCallback(
       (bookHash: string) => {
@@ -1024,7 +1204,12 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
     );
 
     useEffect(() => {
-      if (dirtyPagesRef.current.size === 0 && !hasDirtyWorkspaceLinks) return;
+      if (
+        !pageSyncQueueRef.current.hasDirtyForBook(book.contentHash) &&
+        !hasDirtyWorkspaceLinks
+      ) {
+        return;
+      }
       if (saveTimerRef.current !== null) {
         window.clearTimeout(saveTimerRef.current);
         saveTimerRef.current = null;
@@ -1044,16 +1229,27 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
 
     useEffect(() => {
       const bookHash = book.contentHash;
-      const onVisibility = () => {
+      const blurActiveEditor = () => {
+        const activeEl = document.activeElement as HTMLElement | null;
         if (
-          document.visibilityState === 'hidden' &&
-          dirtyPagesRef.current.size > 0
+          activeEl &&
+          pagesStageRef.current?.contains(activeEl) &&
+          (activeEl.tagName === 'TEXTAREA' || activeEl.tagName === 'INPUT')
         ) {
-          void flushPendingAnnotationSaves(bookHash);
+          activeEl.blur();
+        }
+      };
+      const onVisibility = () => {
+        if (document.visibilityState === 'hidden') {
+          blurActiveEditor();
+          if (pageSyncQueueRef.current.hasDirtyForBook(bookHash)) {
+            void flushPendingAnnotationSaves(bookHash);
+          }
         }
       };
       const onPageHide = () => {
-        if (dirtyPagesRef.current.size > 0) {
+        blurActiveEditor();
+        if (pageSyncQueueRef.current.hasDirtyForBook(bookHash)) {
           void flushPendingAnnotationSaves(bookHash);
         }
       };
@@ -1062,26 +1258,99 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
       return () => {
         document.removeEventListener('visibilitychange', onVisibility);
         window.removeEventListener('pagehide', onPageHide);
+        blurActiveEditor();
         if (saveTimerRef.current !== null) {
           window.clearTimeout(saveTimerRef.current);
           saveTimerRef.current = null;
         }
-        const dirty = Array.from(dirtyPagesRef.current);
-        if (dirty.length > 0) {
-          const snapshot = pageAnnotationsRef.current;
-          for (const p of dirty) {
-            const rec = snapshot[p];
-            if (rec && rec.contentHash === bookHash) {
-              void savePageAnnotation(rec);
-            }
-          }
-          dirtyPagesRef.current.clear();
+        if (pageSyncQueueRef.current.hasDirtyForBook(bookHash)) {
+          void flushPendingAnnotationSaves(bookHash);
         }
       };
     }, [book.contentHash, flushPendingAnnotationSaves]);
 
+    const applyExternalPageAnnotation = useCallback(
+      (record: PageAnnotationRecord) => {
+        if (record.contentHash !== activeBookHashRef.current) return;
+        const pageNum = record.pageNumber;
+        const decision = shouldApplyExternalPageUpdate({
+          local: pageAnnotationsRef.current[pageNum],
+          incoming: record,
+          isDirty: pageSyncQueueRef.current.isDirty(record.contentHash, pageNum),
+          failedLoad: failedLoadPagesRef.current.has(pageNum),
+          allowMissingLocal: false,
+        });
+        if (decision === 'conflict') {
+          setExternalConflictPages((prev) =>
+            prev.includes(pageNum)
+              ? prev
+              : [...prev, pageNum].sort((a, b) => a - b),
+          );
+          recordDiagnostic(
+            'storage-error',
+            `Conflito detectado na página ${pageNum}: alterada em outra aba enquanto há edição pendente local.`,
+            { context: { contentHash: record.contentHash, pageNumber: pageNum } },
+          );
+          return;
+        }
+        if (decision !== 'apply') return;
+        const nextCache = {
+          ...pageAnnotationsRef.current,
+          [pageNum]: record,
+        };
+        pageAnnotationsRef.current = nextCache;
+        setPageAnnotations(nextCache);
+      },
+      [],
+    );
+
+    // Sincroniza atualizações de páginas vindas de outras abas sem sobrescrever edições locais pendentes
+    useEffect(() => {
+      const unsubscribe = getTabSyncChannel().subscribe((msg) => {
+        if (msg.type !== 'page-annotation-saved') return;
+        if (msg.contentHash !== activeBookHashRef.current) return;
+        const pageNum = msg.pageNumber;
+        const local = pageAnnotationsRef.current[pageNum];
+        if (!local) return;
+        if (pageSyncQueueRef.current.isDirty(msg.contentHash, pageNum)) {
+          if (msg.updatedAt >= local.updatedAt) {
+            setExternalConflictPages((prev) =>
+              prev.includes(pageNum)
+                ? prev
+                : [...prev, pageNum].sort((a, b) => a - b),
+            );
+            recordDiagnostic(
+              'storage-error',
+              `A página ${pageNum} foi salva em outra aba enquanto há edição local pendente.`,
+              { context: { contentHash: msg.contentHash, pageNumber: pageNum } },
+            );
+          }
+          return;
+        }
+        if (msg.updatedAt < local.updatedAt) return;
+        const reqBookHash = msg.contentHash;
+        void loadPageAnnotation(reqBookHash, pageNum)
+          .then((fresh) => {
+            if (activeBookHashRef.current !== reqBookHash) return;
+            applyExternalPageAnnotation(fresh);
+          })
+          .catch(() => {
+            // Ignora falha transitória de recarga externa; leitura principal já sinaliza erros
+          });
+      });
+      return unsubscribe;
+    }, [applyExternalPageAnnotation]);
+
     const applyPageSnapshot = useCallback(
       (pageNumber: number, snapshot: PageSnapshot) => {
+        if (failedLoadPagesRef.current.has(pageNumber)) {
+          recordDiagnostic(
+            'storage-error',
+            `Edição bloqueada na página ${pageNumber} porque o carregamento anterior falhou.`,
+            { context: { contentHash: book.contentHash, pageNumber } },
+          );
+          return;
+        }
         if (!isReadOnly) {
           searchIndexer.pauseForActivity('writing', 1400);
         }
@@ -1093,7 +1362,7 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
           strokes: snapshot.strokes,
           blocks: snapshot.blocks,
           pdfAnchors: snapshot.pdfAnchors,
-          updatedAt: Date.now(),
+          updatedAt: nextLogicalTimestamp(existing.updatedAt),
         };
         const nextCache = {
           ...pageAnnotationsRef.current,
@@ -1101,22 +1370,99 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
         };
         pageAnnotationsRef.current = nextCache;
         setPageAnnotations(nextCache);
-        dirtyPagesRef.current.add(pageNumber);
-        if (autoSaveIntervalRef.current !== 'instant') {
-          setHasUnsavedChanges(true);
-        }
+        pageSyncQueueRef.current.markDirty(updated);
+        onPageAnnotationMutated?.(updated);
+        setHasUnsavedChanges(true);
         scheduleDirtySave(book.contentHash);
       },
-      [isReadOnly, book.contentHash, scheduleDirtySave],
+      [isReadOnly, book.contentHash, scheduleDirtySave, onPageAnnotationMutated],
     );
 
-    const pushHistoryEntry = useCallback((entry: HistoryEntry) => {
-      setUndoStack((stack) => {
-        const next = [...stack, entry];
-        return next.length > 50 ? next.slice(next.length - 50) : next;
-      });
-      setRedoStack([]);
-    }, []);
+    const collectProtectedAssetIds = useCallback(
+      (undoEntries: readonly HistoryEntry[], redoEntries: readonly HistoryEntry[]) => {
+        const ids = new Set<string>();
+        for (const entry of [...undoEntries, ...redoEntries]) {
+          if (entry.kind !== 'page') continue;
+          for (const id of collectAssetIdsFromBlocks(entry.before.blocks)) {
+            ids.add(id);
+          }
+          for (const id of collectAssetIdsFromBlocks(entry.after.blocks)) {
+            ids.add(id);
+          }
+        }
+        return ids;
+      },
+      [],
+    );
+
+    const runAssetGc = useCallback(
+      async (extraCandidates: Iterable<string> = []) => {
+        const candidates = new Set<string>(pendingGcAssetIdsRef.current);
+        for (const id of extraCandidates) {
+          if (id) candidates.add(id);
+        }
+        if (candidates.size === 0) return;
+        const protectedIds = collectProtectedAssetIds(
+          undoStackRef.current,
+          redoStackRef.current,
+        );
+        try {
+          const deletedIds = await deleteUnreferencedAssets(candidates, protectedIds);
+          if (deletedIds.length === 0) return;
+          for (const id of deletedIds) {
+            pendingGcAssetIdsRef.current.delete(id);
+          }
+          let revokedAny = false;
+          const nextMap = { ...assetUrlsRef.current };
+          for (const id of deletedIds) {
+            if (nextMap[id]) {
+              URL.revokeObjectURL(nextMap[id]);
+              delete nextMap[id];
+              revokedAny = true;
+            }
+          }
+          if (revokedAny) {
+            assetUrlsRef.current = nextMap;
+            setAssetUrls(nextMap);
+          }
+        } catch {
+          // Falha de GC não deve interromper o fluxo principal de edição
+        }
+      },
+      [collectProtectedAssetIds],
+    );
+
+    const pushHistoryEntry = useCallback(
+      (entry: HistoryEntry) => {
+        const droppedRedoAssets = collectProtectedAssetIds([], redoStackRef.current);
+        const droppedUndoAssets: string[] = [];
+        const combined = [...undoStackRef.current, entry];
+        let nextUndo = combined;
+        if (combined.length > 50) {
+          const evicted = combined.slice(0, combined.length - 50);
+          for (const ev of evicted) {
+            if (ev.kind === 'page') {
+              droppedUndoAssets.push(
+                ...collectAssetIdsFromBlocks(ev.before.blocks),
+                ...collectAssetIdsFromBlocks(ev.after.blocks),
+              );
+            }
+          }
+          nextUndo = combined.slice(combined.length - 50);
+        }
+        undoStackRef.current = nextUndo;
+        redoStackRef.current = [];
+        setUndoStack(nextUndo);
+        setRedoStack([]);
+        const candidates = [...droppedUndoAssets, ...droppedRedoAssets].filter((id) =>
+          pendingGcAssetIdsRef.current.has(id),
+        );
+        if (candidates.length > 0) {
+          window.setTimeout(() => void runAssetGc(candidates), 0);
+        }
+      },
+      [collectProtectedAssetIds, runAssetGc],
+    );
 
     const getPageSnapshot = useCallback((pageNumber: number): PageSnapshot => {
       const rec = pageAnnotationsRef.current[pageNumber];
@@ -1170,22 +1516,32 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
 
     const handlePreviewBlockUpdate = useCallback(
       (pageNumber: number, blockId: string, patch: Partial<BlockRecord>) => {
-        if (isReadOnly) return;
+        if (isReadOnly || failedLoadPagesRef.current.has(pageNumber)) return;
         searchIndexer.pauseForActivity('writing', 1400);
         const existing =
           pageAnnotationsRef.current[pageNumber] ??
           createEmptyPageAnnotation(book.contentHash, pageNumber);
+        const now = nextLogicalTimestamp(existing.updatedAt);
         const nextBlocks = existing.blocks.map((b) =>
-          b.id === blockId ? { ...b, ...patch, updatedAt: Date.now() } : b,
+          b.id === blockId ? { ...b, ...patch, updatedAt: now } : b,
         );
+        const updated: PageAnnotationRecord = {
+          ...existing,
+          blocks: nextBlocks,
+          updatedAt: now,
+        };
         const nextCache = {
           ...pageAnnotationsRef.current,
-          [pageNumber]: { ...existing, blocks: nextBlocks },
+          [pageNumber]: updated,
         };
         pageAnnotationsRef.current = nextCache;
         setPageAnnotations(nextCache);
+        pageSyncQueueRef.current.markDirty(updated);
+        onPageAnnotationMutated?.(updated);
+        setHasUnsavedChanges(true);
+        scheduleDirtySave(book.contentHash);
       },
-      [isReadOnly, book.contentHash],
+      [isReadOnly, book.contentHash, scheduleDirtySave, onPageAnnotationMutated],
     );
 
     const handleCommitBlockUpdate = useCallback(
@@ -1195,7 +1551,7 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
         patch: Partial<BlockRecord>,
         beforeSnapshot: BlockRecord,
       ) => {
-        if (isReadOnly) return;
+        if (isReadOnly || failedLoadPagesRef.current.has(pageNumber)) return;
         const current = getPageSnapshot(pageNumber);
         const beforeBlocks = current.blocks.map((b) =>
           b.id === blockId ? beforeSnapshot : b,
@@ -1211,50 +1567,171 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
       [isReadOnly, getPageSnapshot, pushHistoryEntry, applyPageSnapshot],
     );
 
-    const handleDeleteBlock = useCallback(
-      (pageNumber: number, blockId: string) => {
-        if (isReadOnly) return;
-        const before = getPageSnapshot(pageNumber);
-        const after: PageSnapshot = {
-          ...before,
-          blocks: before.blocks.filter((b) => b.id !== blockId),
-        };
-        const { removed } = removeLinksForEndpoint(
-          bookLinksRef.current,
-          book.contentHash,
-          'block',
-          blockId,
-        );
-        pushHistoryEntry({
-          kind: 'page',
-          pageNumber,
-          before,
-          after,
-          removedLinks: removed.length > 0 ? removed : undefined,
-        });
-        applyPageSnapshot(pageNumber, after);
-        if (removed.length > 0) {
-          onApplyLinkDelta([], removed);
-          onScheduleWorkspaceLinksSave();
+    const deleteEndpointAtomically = useCallback(
+      async (params: {
+        pageNumber: number;
+        itemType: 'block' | 'pdf-anchor';
+        itemId: string;
+      }) => {
+        const { pageNumber, itemType, itemId } = params;
+        if (isReadOnly || failedLoadPagesRef.current.has(pageNumber)) return;
+        const reqBookHash = activeBookHashRef.current;
+
+        try {
+          // Busca links atualizados no IndexedDB para evitar órfãos se a carga inicial não concluiu
+          const dbLinks = await loadLinksForBook(reqBookHash);
+          if (activeBookHashRef.current !== reqBookHash) return;
+          if (failedLoadPagesRef.current.has(pageNumber)) return;
+          const allLinks = mergeUniqueLinks(dbLinks, bookLinksRef.current);
+          const { removed } = removeLinksForEndpoint(
+            allLinks,
+            reqBookHash,
+            itemType,
+            itemId,
+          );
+
+          // Recarrega o snapshot MAIS RECENTE após o await para não sobrescrever
+          // edições concorrentes feitas na mesma página durante a leitura dos links.
+          const existing =
+            pageAnnotationsRef.current[pageNumber] ??
+            createEmptyPageAnnotation(reqBookHash, pageNumber);
+          const before: PageSnapshot = {
+            strokes: existing.strokes,
+            blocks: existing.blocks,
+            pdfAnchors: existing.pdfAnchors,
+          };
+          const targetBlock =
+            itemType === 'block'
+              ? before.blocks.find((b) => b.id === itemId) ?? null
+              : null;
+          const after: PageSnapshot =
+            itemType === 'block'
+              ? {
+                  ...before,
+                  blocks: before.blocks.filter((b) => b.id !== itemId),
+                }
+              : {
+                  ...before,
+                  pdfAnchors: before.pdfAnchors.filter((a) => a.id !== itemId),
+                };
+          const updatedRecord: PageAnnotationRecord = {
+            ...existing,
+            strokes: after.strokes,
+            blocks: after.blocks,
+            pdfAnchors: after.pdfAnchors,
+            updatedAt: nextLogicalTimestamp(existing.updatedAt),
+          };
+
+          const writeResult = await savePageAnnotationWithLinks(
+            updatedRecord,
+            [],
+            removed.map((l) => l.id),
+          );
+          if (!writeResult.applied) {
+            setSaveErrorMessage(
+              'A página foi atualizada em outra aba antes da exclusão. Recarregue a página para tentar novamente.',
+            );
+            return;
+          }
+          if (activeBookHashRef.current !== reqBookHash) return;
+
+          pageSyncQueueRef.current.clearPageIfNotNewer(
+            reqBookHash,
+            pageNumber,
+            updatedRecord.updatedAt,
+          );
+          const nextCache = {
+            ...pageAnnotationsRef.current,
+            [pageNumber]: updatedRecord,
+          };
+          pageAnnotationsRef.current = nextCache;
+          setPageAnnotations(nextCache);
+          onPageAnnotationMutated?.(updatedRecord);
+          setHasUnsavedChanges(pageSyncQueueRef.current.hasDirtyForBook(reqBookHash));
+          setSaveErrorMessage(null);
+          setLastSavedAt(Date.now());
+
+          const syncChannel = getTabSyncChannel();
+          syncChannel.post({
+            type: 'page-annotation-saved',
+            contentHash: reqBookHash,
+            pageNumber,
+            updatedAt: updatedRecord.updatedAt,
+          });
+
+          if (targetBlock?.assetId) {
+            pendingGcAssetIdsRef.current.add(targetBlock.assetId);
+          }
+
+          pushHistoryEntry({
+            kind: 'page',
+            pageNumber,
+            before,
+            after,
+            removedLinks: removed.length > 0 ? removed : undefined,
+          });
+
+          if (removed.length > 0) {
+            if (onLinksAtomicallyDeleted) {
+              onLinksAtomicallyDeleted(removed);
+            } else {
+              onApplyLinkDelta([], removed);
+              onScheduleWorkspaceLinksSave();
+            }
+          }
+          if (itemType === 'block') {
+            setSelectedBlock((curr) => (curr?.blockId === itemId ? null : curr));
+          } else {
+            setSelectedAnchor((curr) => (curr?.anchorId === itemId ? null : curr));
+          }
+          onSelectLink(null);
+        } catch (err) {
+          const msg =
+            itemType === 'block'
+              ? 'Falha ao excluir bloco e ligações associadas. Nenhuma alteração foi aplicada.'
+              : 'Falha ao excluir âncora e ligações associadas. Nenhuma alteração foi aplicada.';
+          recordDiagnostic('storage-error', msg, {
+            stack: err instanceof Error ? err.stack : undefined,
+            context: { contentHash: reqBookHash, pageNumber, itemType, itemId },
+          });
+          setSaveErrorMessage(msg);
         }
-        setSelectedBlock((curr) => (curr?.blockId === blockId ? null : curr));
-        onSelectLink(null);
       },
       [
         isReadOnly,
         getPageSnapshot,
-        book.contentHash,
+        onPageAnnotationMutated,
         pushHistoryEntry,
-        applyPageSnapshot,
+        onLinksAtomicallyDeleted,
         onApplyLinkDelta,
         onScheduleWorkspaceLinksSave,
         onSelectLink,
       ],
     );
 
-    // Única criação permitida na CONSULTA: marcar âncora de origem ou destino de ligação
+    const handleDeleteBlock = useCallback(
+      (pageNumber: number, blockId: string) => {
+        void deleteEndpointAtomically({
+          pageNumber,
+          itemType: 'block',
+          itemId: blockId,
+        });
+      },
+      [deleteEndpointAtomically],
+    );
+
+    // Única criação permitida na CONSULTA: marcar âncora de origem ou destino de ligação.
+    // Quando o mesmo livro também está aberto em ESTUDO, delega ao painel ESTUDO
+    // para manter fila única de gravação e evitar conflito entre painéis.
     const handleCreatePdfAnchor = useCallback(
       (pageNumber: number, anchor: PdfAnchorRecord) => {
+        if (
+          isReadOnly &&
+          onCreateAnchorOnPeerBook?.(book.contentHash, pageNumber, anchor)
+        ) {
+          return;
+        }
+        if (failedLoadPagesRef.current.has(pageNumber)) return;
         const before = getPageSnapshot(pageNumber);
         const after: PageSnapshot = {
           ...before,
@@ -1272,6 +1749,8 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
       },
       [
         isReadOnly,
+        book.contentHash,
+        onCreateAnchorOnPeerBook,
         getPageSnapshot,
         pushHistoryEntry,
         applyPageSnapshot,
@@ -1281,41 +1760,115 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
 
     const handleDeletePdfAnchor = useCallback(
       (pageNumber: number, anchorId: string) => {
-        if (isReadOnly) return;
+        void deleteEndpointAtomically({
+          pageNumber,
+          itemType: 'pdf-anchor',
+          itemId: anchorId,
+        });
+      },
+      [deleteEndpointAtomically],
+    );
+
+    const handleCreateClipBlockWithAsset = useCallback(
+      async (
+        pageNumber: number,
+        baseBlock: Omit<BlockRecord, 'assetId'>,
+        assetData: { blob: Blob; width: number; height: number },
+      ): Promise<void> => {
+        if (isReadOnly || failedLoadPagesRef.current.has(pageNumber)) {
+          throw new Error('Operação não permitida nesta página.');
+        }
+        const reqBookHash = activeBookHashRef.current;
+        const assetId = makeLocalId('ast');
+        const assetRec: AssetRecord = {
+          id: assetId,
+          mimeType: assetData.blob.type || 'image/png',
+          blob: assetData.blob,
+          width: assetData.width,
+          height: assetData.height,
+          createdAt: Date.now(),
+        };
+        const block: BlockRecord = { ...baseBlock, assetId };
         const before = getPageSnapshot(pageNumber);
         const after: PageSnapshot = {
           ...before,
-          pdfAnchors: before.pdfAnchors.filter((a) => a.id !== anchorId),
+          blocks: [...before.blocks, block],
         };
-        const { removed } = removeLinksForEndpoint(
-          bookLinksRef.current,
-          book.contentHash,
-          'pdf-anchor',
-          anchorId,
-        );
-        pushHistoryEntry({
-          kind: 'page',
-          pageNumber,
-          before,
-          after,
-          removedLinks: removed.length > 0 ? removed : undefined,
-        });
-        applyPageSnapshot(pageNumber, after);
-        if (removed.length > 0) {
-          onApplyLinkDelta([], removed);
-          onScheduleWorkspaceLinksSave();
+        const existing =
+          pageAnnotationsRef.current[pageNumber] ??
+          createEmptyPageAnnotation(reqBookHash, pageNumber);
+        const updatedRecord: PageAnnotationRecord = {
+          ...existing,
+          strokes: after.strokes,
+          blocks: after.blocks,
+          pdfAnchors: after.pdfAnchors,
+          updatedAt: nextLogicalTimestamp(existing.updatedAt),
+        };
+
+        try {
+          // Grava página e asset atomicamente: falha no bloco ou escrita stale reverte/ignora o asset
+          const writeResult = await savePageAnnotationWithAsset(
+            updatedRecord,
+            assetRec,
+          );
+          if (!writeResult.applied) {
+            throw new Error(
+              'A página foi atualizada em outra aba antes de salvar o recorte.',
+            );
+          }
+        } catch (err) {
+          const msg =
+            err instanceof Error && err.message.includes('outra aba')
+              ? err.message
+              : 'Falha ao salvar recorte de imagem. Nenhum arquivo órfão foi criado.';
+          recordDiagnostic('storage-error', msg, {
+            stack: err instanceof Error ? err.stack : undefined,
+            context: { contentHash: reqBookHash, pageNumber },
+          });
+          setSaveErrorMessage(msg);
+          throw err;
         }
-        setSelectedAnchor((curr) => (curr?.anchorId === anchorId ? null : curr));
+
+        if (activeBookHashRef.current !== reqBookHash) return;
+
+        const objUrl = URL.createObjectURL(assetData.blob);
+        const nextAssets = { ...assetUrlsRef.current, [assetId]: objUrl };
+        assetUrlsRef.current = nextAssets;
+        setAssetUrls(nextAssets);
+
+        pageSyncQueueRef.current.clearPageIfNotNewer(
+          reqBookHash,
+          pageNumber,
+          updatedRecord.updatedAt,
+        );
+        const nextCache = {
+          ...pageAnnotationsRef.current,
+          [pageNumber]: updatedRecord,
+        };
+        pageAnnotationsRef.current = nextCache;
+        setPageAnnotations(nextCache);
+        onPageAnnotationMutated?.(updatedRecord);
+        setHasUnsavedChanges(pageSyncQueueRef.current.hasDirtyForBook(reqBookHash));
+        setSaveErrorMessage(null);
+        setLastSavedAt(Date.now());
+
+        getTabSyncChannel().post({
+          type: 'page-annotation-saved',
+          contentHash: reqBookHash,
+          pageNumber,
+          updatedAt: updatedRecord.updatedAt,
+        });
+
+        pushHistoryEntry({ kind: 'page', pageNumber, before, after });
+        setSelectedBlock({ pageNumber, blockId: block.id });
+        setSelectedAnchor(null);
         onSelectLink(null);
       },
       [
         isReadOnly,
         getPageSnapshot,
-        book.contentHash,
+        onPageAnnotationMutated,
         pushHistoryEntry,
-        applyPageSnapshot,
-        onApplyLinkDelta,
-        onScheduleWorkspaceLinksSave,
         onSelectLink,
       ],
     );
@@ -1325,6 +1878,7 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
         if (isReadOnly) {
           throw new Error('Operação não permitida em modo somente leitura.');
         }
+        const reqBookHash = activeBookHashRef.current;
         const assetId = makeLocalId('ast');
         const rec: AssetRecord = {
           id: assetId,
@@ -1335,6 +1889,11 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
           createdAt: Date.now(),
         };
         await saveAsset(rec);
+        // Se o livro mudou durante o saveAsset, remove o asset imediatamente para evitar órfão
+        if (activeBookHashRef.current !== reqBookHash) {
+          void deleteAsset(assetId).catch(() => {});
+          throw new Error('Livro alterado durante a criação do asset.');
+        }
         const objUrl = URL.createObjectURL(blob);
         const nextMap = { ...assetUrlsRef.current, [assetId]: objUrl };
         assetUrlsRef.current = nextMap;
@@ -1346,46 +1905,52 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
 
     const handleUndo = useCallback(() => {
       if (isReadOnly) return;
-      setUndoStack((stack) => {
-        if (stack.length === 0) return stack;
-        const entry = stack[stack.length - 1];
-        setRedoStack((r) => [...r, entry]);
-        if (entry.kind === 'page') {
-          applyPageSnapshot(entry.pageNumber, entry.before);
-          if (entry.removedLinks && entry.removedLinks.length > 0) {
-            onApplyLinkDelta(entry.removedLinks, []);
-          }
-          setSelectedSelection({ pageNumber: entry.pageNumber, ids: [] });
-        } else {
-          onApplyLinkDelta(entry.removed, entry.added);
+      const stack = undoStackRef.current;
+      if (stack.length === 0) return;
+      const entry = stack[stack.length - 1];
+      const nextUndo = stack.slice(0, -1);
+      const nextRedo = [...redoStackRef.current, entry];
+      undoStackRef.current = nextUndo;
+      redoStackRef.current = nextRedo;
+      setUndoStack(nextUndo);
+      setRedoStack(nextRedo);
+      if (entry.kind === 'page') {
+        applyPageSnapshot(entry.pageNumber, entry.before);
+        if (entry.removedLinks && entry.removedLinks.length > 0) {
+          onApplyLinkDelta(entry.removedLinks, []);
         }
-        setSelectedBlock(null);
-        setSelectedAnchor(null);
-        onSelectLink(null);
-        return stack.slice(0, -1);
-      });
+        setSelectedSelection({ pageNumber: entry.pageNumber, ids: [] });
+      } else {
+        onApplyLinkDelta(entry.removed, entry.added);
+      }
+      setSelectedBlock(null);
+      setSelectedAnchor(null);
+      onSelectLink(null);
     }, [isReadOnly, applyPageSnapshot, onApplyLinkDelta, onSelectLink]);
 
     const handleRedo = useCallback(() => {
       if (isReadOnly) return;
-      setRedoStack((stack) => {
-        if (stack.length === 0) return stack;
-        const entry = stack[stack.length - 1];
-        setUndoStack((u) => [...u, entry].slice(-50));
-        if (entry.kind === 'page') {
-          applyPageSnapshot(entry.pageNumber, entry.after);
-          if (entry.removedLinks && entry.removedLinks.length > 0) {
-            onApplyLinkDelta([], entry.removedLinks);
-          }
-          setSelectedSelection({ pageNumber: entry.pageNumber, ids: [] });
-        } else {
-          onApplyLinkDelta(entry.added, entry.removed);
+      const stack = redoStackRef.current;
+      if (stack.length === 0) return;
+      const entry = stack[stack.length - 1];
+      const nextRedo = stack.slice(0, -1);
+      const nextUndo = [...undoStackRef.current, entry].slice(-50);
+      redoStackRef.current = nextRedo;
+      undoStackRef.current = nextUndo;
+      setRedoStack(nextRedo);
+      setUndoStack(nextUndo);
+      if (entry.kind === 'page') {
+        applyPageSnapshot(entry.pageNumber, entry.after);
+        if (entry.removedLinks && entry.removedLinks.length > 0) {
+          onApplyLinkDelta([], entry.removedLinks);
         }
-        setSelectedBlock(null);
-        setSelectedAnchor(null);
-        onSelectLink(null);
-        return stack.slice(0, -1);
-      });
+        setSelectedSelection({ pageNumber: entry.pageNumber, ids: [] });
+      } else {
+        onApplyLinkDelta(entry.added, entry.removed);
+      }
+      setSelectedBlock(null);
+      setSelectedAnchor(null);
+      onSelectLink(null);
     }, [isReadOnly, applyPageSnapshot, onApplyLinkDelta, onSelectLink]);
 
     const handleDeleteSelection = useCallback(() => {
@@ -1518,16 +2083,39 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
         jumpToPage(endpoint.pageNumber);
 
         // Garante carregamento da página caso esteja distante da página atual
+        const reqBookHash = book.contentHash;
         if (!pageAnnotationsRef.current[endpoint.pageNumber]) {
-          void loadPageAnnotation(book.contentHash, endpoint.pageNumber).then(
-            (rec) => {
+          void loadPageAnnotation(reqBookHash, endpoint.pageNumber)
+            .then((rec) => {
+              if (activeBookHashRef.current !== reqBookHash) return;
+              if (failedLoadPagesRef.current.has(endpoint.pageNumber)) return;
+              if (pageSyncQueueRef.current.isDirty(reqBookHash, endpoint.pageNumber)) {
+                return;
+              }
+              if (pageAnnotationsRef.current[endpoint.pageNumber]) return;
               pageAnnotationsRef.current = {
                 ...pageAnnotationsRef.current,
                 [endpoint.pageNumber]: rec,
               };
               setPageAnnotations({ ...pageAnnotationsRef.current });
-            },
-          );
+            })
+            .catch((err) => {
+              if (activeBookHashRef.current !== reqBookHash) return;
+              if (!failedLoadPagesRef.current.has(endpoint.pageNumber)) {
+                failedLoadPagesRef.current.add(endpoint.pageNumber);
+                setFailedLoadPages(
+                  Array.from(failedLoadPagesRef.current).sort((a, b) => a - b),
+                );
+              }
+              recordDiagnostic(
+                'storage-error',
+                `Falha ao carregar anotações da página ${endpoint.pageNumber} durante foco em ligação.`,
+                {
+                  stack: err instanceof Error ? err.stack : undefined,
+                  context: { contentHash: reqBookHash, pageNumber: endpoint.pageNumber },
+                },
+              );
+            });
         }
 
         if (endpoint.itemType === 'block') {
@@ -1554,6 +2142,7 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
 
         let attempts = 0;
         const scrollItemIntoView = () => {
+          if (activeBookHashRef.current !== reqBookHash) return;
           const container = scrollContainerRef.current;
           if (!container) return;
           const selector =
@@ -1814,6 +2403,7 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
 
         if (imageFile) {
           e.preventDefault();
+          const reqBookHash = activeBookHashRef.current;
           let imgW = 320;
           let imgH = 220;
           try {
@@ -1824,7 +2414,7 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
           } catch {
             // Mantém fallback
           }
-          const assetId = await handleCreateClipAsset(imageFile, imgW, imgH);
+          if (activeBookHashRef.current !== reqBookHash) return;
           const aspect = imgH / Math.max(1, imgW);
           const boxH = Math.min(
             Math.round(layout.pageHeightPx * 0.55),
@@ -1836,22 +2426,25 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
             layout,
           );
           const now = Date.now();
-          handleCreateBlock(
-            targetPage,
-            {
-              id: makeLocalId('blk'),
-              kind: 'image',
-              zone: 'right',
-              x: norm.x,
-              y: norm.y,
-              width: norm.width,
-              height: norm.height,
-              assetId,
-              createdAt: now,
-              updatedAt: now,
-            },
-            false,
-          );
+          try {
+            await handleCreateClipBlockWithAsset(
+              targetPage,
+              {
+                id: makeLocalId('blk'),
+                kind: 'image',
+                zone: 'right',
+                x: norm.x,
+                y: norm.y,
+                width: norm.width,
+                height: norm.height,
+                createdAt: now,
+                updatedAt: now,
+              },
+              { blob: imageFile, width: imgW, height: imgH },
+            );
+          } catch {
+            // Erro já registrado e exibido no banner de salvamento
+          }
           return;
         }
 
@@ -1893,7 +2486,7 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
       annotationMode,
       loadStatus,
       getBandLayoutForPage,
-      handleCreateClipAsset,
+      handleCreateClipBlockWithAsset,
       handleCreateBlock,
     ]);
 
@@ -2035,8 +2628,28 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
     // Handlers do sumário e marcadores manuais salvos à parte do PDF
     const handleRenameOutlineNode = useCallback(
       (nodeId: string, isManual: boolean, nextTitle: string) => {
-        if (!onUpdateBook) return;
         const cleanTitle = sanitizeOutlineTitle(nextTitle);
+        if (onPatchBook) {
+          void onPatchBook(book.contentHash, (curr) => {
+            if (isManual) {
+              return {
+                ...curr,
+                manualOutlineItems: (curr.manualOutlineItems ?? []).map((item) =>
+                  item.id === nodeId ? { ...item, title: cleanTitle } : item,
+                ),
+              };
+            }
+            return {
+              ...curr,
+              outlineRenames: {
+                ...(curr.outlineRenames ?? {}),
+                [nodeId]: cleanTitle,
+              },
+            };
+          });
+          return;
+        }
+        if (!onUpdateBook) return;
         if (isManual) {
           const nextManual = (book.manualOutlineItems ?? []).map((item) =>
             item.id === nodeId ? { ...item, title: cleanTitle } : item,
@@ -2050,17 +2663,26 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
           void onUpdateBook({ ...book, outlineRenames: nextRenames });
         }
       },
-      [book, onUpdateBook],
+      [book, onPatchBook, onUpdateBook],
     );
 
     const handleResetPdfOutlineRename = useCallback(
       (nodeId: string) => {
+        if (onPatchBook) {
+          void onPatchBook(book.contentHash, (curr) => {
+            if (!curr.outlineRenames?.[nodeId]) return curr;
+            const nextRenames = { ...curr.outlineRenames };
+            delete nextRenames[nodeId];
+            return { ...curr, outlineRenames: nextRenames };
+          });
+          return;
+        }
         if (!onUpdateBook || !book.outlineRenames?.[nodeId]) return;
         const nextRenames = { ...book.outlineRenames };
         delete nextRenames[nodeId];
         void onUpdateBook({ ...book, outlineRenames: nextRenames });
       },
-      [book, onUpdateBook],
+      [book, onPatchBook, onUpdateBook],
     );
 
     const handleAddManualOutlineItem = useCallback(
@@ -2069,7 +2691,6 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
         pageNumber: number;
         parentId?: string | null;
       }) => {
-        if (!onUpdateBook) return;
         const item: ManualOutlineItem = {
           id: makeLocalId('bm'),
           title: sanitizeOutlineTitle(params.title),
@@ -2077,31 +2698,48 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
           parentId: params.parentId ?? null,
           createdAt: Date.now(),
         };
+        if (onPatchBook) {
+          void onPatchBook(book.contentHash, (curr) => ({
+            ...curr,
+            manualOutlineItems: [...(curr.manualOutlineItems ?? []), item],
+          }));
+          return;
+        }
+        if (!onUpdateBook) return;
         const nextManual = [...(book.manualOutlineItems ?? []), item];
         void onUpdateBook({ ...book, manualOutlineItems: nextManual });
       },
-      [book, totalPages, onUpdateBook],
+      [book, totalPages, onPatchBook, onUpdateBook],
     );
 
     const handleDeleteManualOutlineItem = useCallback(
       (itemId: string) => {
-        if (!onUpdateBook) return;
-        const existing = book.manualOutlineItems ?? [];
-        const toRemove = new Set<string>([itemId]);
-        let added = true;
-        while (added) {
-          added = false;
-          for (const item of existing) {
-            if (item.parentId && toRemove.has(item.parentId) && !toRemove.has(item.id)) {
-              toRemove.add(item.id);
-              added = true;
+        const filterOutTree = (existing: ManualOutlineItem[]) => {
+          const toRemove = new Set<string>([itemId]);
+          let added = true;
+          while (added) {
+            added = false;
+            for (const item of existing) {
+              if (item.parentId && toRemove.has(item.parentId) && !toRemove.has(item.id)) {
+                toRemove.add(item.id);
+                added = true;
+              }
             }
           }
+          return existing.filter((item) => !toRemove.has(item.id));
+        };
+        if (onPatchBook) {
+          void onPatchBook(book.contentHash, (curr) => ({
+            ...curr,
+            manualOutlineItems: filterOutTree(curr.manualOutlineItems ?? []),
+          }));
+          return;
         }
-        const nextManual = existing.filter((item) => !toRemove.has(item.id));
+        if (!onUpdateBook) return;
+        const nextManual = filterOutTree(book.manualOutlineItems ?? []);
         void onUpdateBook({ ...book, manualOutlineItems: nextManual });
       },
-      [book, onUpdateBook],
+      [book, onPatchBook, onUpdateBook],
     );
 
     useEffect(() => {
@@ -2513,6 +3151,13 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
         canRedo: !isReadOnly && redoStack.length > 0,
         hasSelection: !isReadOnly && selectedSelection.ids.length > 0,
         hasUnsavedChanges: hasUnsavedChanges || hasDirtyWorkspaceLinks,
+        saveStatus: saveErrorMessage
+          ? 'error'
+          : isSavingAnnotations
+            ? 'saving'
+            : hasUnsavedChanges || hasDirtyWorkspaceLinks
+              ? 'pending'
+              : 'saved',
         lastSavedAt,
         outlineOpen: showOutlineDrawer,
         searchOpen: showSearchBar,
@@ -2541,6 +3186,8 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
       selectedSelection.ids.length,
       hasUnsavedChanges,
       hasDirtyWorkspaceLinks,
+      isSavingAnnotations,
+      saveErrorMessage,
       lastSavedAt,
       showOutlineDrawer,
       showSearchBar,
@@ -2623,11 +3270,6 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
         const now = Date.now();
 
         if (payload.mode === 'image' && payload.imageData) {
-          const assetId = await handleCreateClipAsset(
-            payload.imageData.blob,
-            payload.imageData.width,
-            payload.imageData.height,
-          );
           const aspect =
             payload.imageData.height / Math.max(1, payload.imageData.width);
           const boxH = Math.min(
@@ -2639,28 +3281,31 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
             'right',
             marginLayout,
           );
-          handleCreateBlock(
-            targetPage,
-            {
-              id: makeLocalId('blk'),
-              kind: 'clip',
-              zone: 'right',
-              x: norm.x,
-              y: norm.y,
-              width: norm.width,
-              height: norm.height,
-              assetId,
-              sourceOrigin: {
-                contentHash: payload.sourceBookHash,
-                pageNumber: payload.sourcePageNumber,
-                rect: payload.normRect,
-                excerptText: payload.excerptText.trim() || undefined,
+          try {
+            await handleCreateClipBlockWithAsset(
+              targetPage,
+              {
+                id: makeLocalId('blk'),
+                kind: 'clip',
+                zone: 'right',
+                x: norm.x,
+                y: norm.y,
+                width: norm.width,
+                height: norm.height,
+                sourceOrigin: {
+                  contentHash: payload.sourceBookHash,
+                  pageNumber: payload.sourcePageNumber,
+                  rect: payload.normRect,
+                  excerptText: payload.excerptText.trim() || undefined,
+                },
+                createdAt: now,
+                updatedAt: now,
               },
-              createdAt: now,
-              updatedAt: now,
-            },
-            false,
-          );
+              payload.imageData,
+            );
+          } catch {
+            // Erro já registrado e exibido no banner de salvamento
+          }
           return;
         }
 
@@ -2702,21 +3347,22 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
         getPageDisplayDimensions,
         settings.penAndMargin.defaultLeftMarginRatio,
         settings.penAndMargin.defaultRightMarginRatio,
-        handleCreateClipAsset,
+        handleCreateClipBlockWithAsset,
         handleCreateBlock,
       ],
     );
 
     const flushPendingEdits = useCallback(async () => {
-      if (isReadOnly) return;
-      const activeEl = document.activeElement as HTMLElement | null;
-      if (
-        activeEl &&
-        pagesStageRef.current?.contains(activeEl) &&
-        (activeEl.tagName === 'TEXTAREA' || activeEl.tagName === 'INPUT')
-      ) {
-        activeEl.blur();
-        await new Promise((r) => window.setTimeout(r, 16));
+      if (!isReadOnly) {
+        const activeEl = document.activeElement as HTMLElement | null;
+        if (
+          activeEl &&
+          pagesStageRef.current?.contains(activeEl) &&
+          (activeEl.tagName === 'TEXTAREA' || activeEl.tagName === 'INPUT')
+        ) {
+          activeEl.blur();
+          await new Promise((r) => window.setTimeout(r, 16));
+        }
       }
       await flushPendingAnnotationSaves(book.contentHash);
     }, [isReadOnly, book.contentHash, flushPendingAnnotationSaves]);
@@ -2766,8 +3412,14 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
           if (isReadOnly) return;
           setReadingState((prev) => ({ ...prev, ...patch }));
         },
-        saveNow: () => flushPendingAnnotationSaves(book.contentHash),
+        saveNow: flushPendingEdits,
         flushPendingEdits,
+        hasDirtyPages: (bookHash, pageNumbers) =>
+          pageNumbers.some((p) =>
+            pageSyncQueueRef.current.isDirty(bookHash, p),
+          ),
+        createPdfAnchor: handleCreatePdfAnchor,
+        applyExternalPageAnnotation,
         receiveClipFromReference,
         undo: handleUndo,
         redo: handleRedo,
@@ -2825,6 +3477,8 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
         toggleAnnotationMode,
         flushPendingAnnotationSaves,
         flushPendingEdits,
+        handleCreatePdfAnchor,
+        applyExternalPageAnnotation,
         receiveClipFromReference,
         handleUndo,
         handleRedo,
@@ -3446,6 +4100,162 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
           </div>
         )}
 
+        {/* Avisos de falha de leitura ou salvamento de anotações */}
+        {failedLoadPages.length > 0 && (
+          <div
+            role="alert"
+            data-testid={`annotation-load-error-banner-${paneRole}`}
+            className="flex shrink-0 items-center justify-between gap-2 border-b px-3 py-1.5 text-xs"
+            style={{
+              backgroundColor: 'rgba(220, 38, 38, 0.12)',
+              borderColor: 'rgba(220, 38, 38, 0.45)',
+              color: 'var(--kt-text)',
+            }}
+          >
+            <span className="flex items-center gap-1.5">
+              <AlertCircle size={13} strokeWidth={1.75} className="shrink-0 text-red-500" />
+              <span>
+                Falha ao carregar anotações da(s) página(s){' '}
+                {failedLoadPages.join(', ')}. Edição bloqueada para proteger seus
+                dados.
+              </span>
+            </span>
+            <button
+              type="button"
+              onClick={() => setRetryLoadToken((n) => n + 1)}
+              className="shrink-0 rounded-md border px-2 py-0.5 text-[11px] font-medium"
+              style={{
+                borderColor: 'rgba(220, 38, 38, 0.5)',
+                backgroundColor: 'var(--kt-surface-elevated)',
+                color: 'var(--kt-text)',
+              }}
+            >
+              Tentar novamente
+            </button>
+          </div>
+        )}
+
+        {saveErrorMessage && (
+          <div
+            role="alert"
+            data-testid={`annotation-save-error-banner-${paneRole}`}
+            className="flex shrink-0 items-center justify-between gap-2 border-b px-3 py-1.5 text-xs"
+            style={{
+              backgroundColor: 'rgba(220, 38, 38, 0.12)',
+              borderColor: 'rgba(220, 38, 38, 0.45)',
+              color: 'var(--kt-text)',
+            }}
+          >
+            <span className="flex items-center gap-1.5">
+              <AlertCircle size={13} strokeWidth={1.75} className="shrink-0 text-red-500" />
+              <span>{saveErrorMessage}</span>
+            </span>
+            <button
+              type="button"
+              onClick={() => void flushPendingEdits()}
+              className="shrink-0 rounded-md border px-2 py-0.5 text-[11px] font-medium"
+              style={{
+                borderColor: 'rgba(220, 38, 38, 0.5)',
+                backgroundColor: 'var(--kt-surface-elevated)',
+                color: 'var(--kt-text)',
+              }}
+            >
+              Tentar salvar
+            </button>
+          </div>
+        )}
+
+        {externalConflictPages.length > 0 && (
+          <div
+            role="alert"
+            data-testid={`annotation-conflict-banner-${paneRole}`}
+            className="flex shrink-0 items-center justify-between gap-2 border-b px-3 py-1.5 text-xs"
+            style={{
+              backgroundColor: 'rgba(245, 158, 11, 0.14)',
+              borderColor: 'rgba(245, 158, 11, 0.45)',
+              color: 'var(--kt-text)',
+            }}
+          >
+            <span className="flex items-center gap-1.5">
+              <AlertCircle size={13} strokeWidth={1.75} className="shrink-0 text-amber-500" />
+              <span>
+                A página {externalConflictPages.join(', ')} foi alterada em outra aba. Suas edições locais foram mantidas.
+              </span>
+            </span>
+            <div className="flex shrink-0 items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  const reqBookHash = activeBookHashRef.current;
+                  const pagesToReload = [...externalConflictPages];
+                  void Promise.all(
+                    pagesToReload.map(async (p) => {
+                      const fresh = await loadPageAnnotation(reqBookHash, p);
+                      return { pageNumber: p, fresh };
+                    }),
+                  )
+                    .then((results) => {
+                      if (activeBookHashRef.current !== reqBookHash) return;
+                      const nextCache = { ...pageAnnotationsRef.current };
+                      for (const { pageNumber, fresh } of results) {
+                        pageSyncQueueRef.current.clearPageIfNotNewer(
+                          reqBookHash,
+                          pageNumber,
+                          Number.MAX_SAFE_INTEGER,
+                        );
+                        failedLoadPagesRef.current.delete(pageNumber);
+                        nextCache[pageNumber] = fresh;
+                      }
+                      pageAnnotationsRef.current = nextCache;
+                      setPageAnnotations(nextCache);
+                      setFailedLoadPages(
+                        Array.from(failedLoadPagesRef.current).sort((a, b) => a - b),
+                      );
+                      setHasUnsavedChanges(
+                        pageSyncQueueRef.current.hasDirtyForBook(reqBookHash),
+                      );
+                      undoStackRef.current = [];
+                      redoStackRef.current = [];
+                      setUndoStack([]);
+                      setRedoStack([]);
+                      setExternalConflictPages([]);
+                    })
+                    .catch((err) => {
+                      recordDiagnostic(
+                        'storage-error',
+                        'Falha ao recarregar página em conflito.',
+                        {
+                          stack: err instanceof Error ? err.stack : undefined,
+                          context: { contentHash: reqBookHash },
+                        },
+                      );
+                    });
+                }}
+                className="shrink-0 rounded-md border px-2 py-0.5 text-[11px] font-medium"
+                style={{
+                  borderColor: 'rgba(245, 158, 11, 0.5)',
+                  backgroundColor: 'var(--kt-surface-elevated)',
+                  color: 'var(--kt-text)',
+                }}
+              >
+                Recarregar
+              </button>
+              <button
+                type="button"
+                onClick={() => setExternalConflictPages([])}
+                className="shrink-0 rounded-md border px-2 py-0.5 text-[11px] font-medium"
+                style={{
+                  borderColor: 'rgba(245, 158, 11, 0.5)',
+                  backgroundColor: 'var(--kt-surface-elevated)',
+                  color: 'var(--kt-text)',
+                }}
+              >
+                Entendi
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* Faixa de marcação de página inteira como destino de ligação */}
         {showPagePickBanner && onPickLinkTarget && (
           <div
@@ -3676,7 +4486,7 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
                     accentColor={settings.accentColor}
                     shouldRender={shouldRender}
                     annotationMode={annotationMode}
-                    readOnly={isReadOnly}
+                    readOnly={isReadOnly || failedLoadPages.includes(pageNum)}
                     referenceAnnotationsVisible={referenceAnnotationsVisible}
                     revealedItemIds={revealedItemIds}
                     searchQuery={activeSearchQuery}
@@ -3746,6 +4556,7 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
                     onCreatePdfAnchor={handleCreatePdfAnchor}
                     onDeletePdfAnchor={handleDeletePdfAnchor}
                     onCreateClipAsset={handleCreateClipAsset}
+                    onCreateClipBlockWithAsset={handleCreateClipBlockWithAsset}
                     onJumpToOrigin={handleJumpToOrigin}
                     onJumpToEndpoint={onJumpToEndpoint}
                     onOpenInNewTab={onOpenInNewTab}

@@ -146,11 +146,24 @@ interface AnnotatedPageBandProps {
     width: number,
     height: number,
   ) => Promise<string>;
+  onCreateClipBlockWithAsset?: (
+    pageNumber: number,
+    block: Omit<BlockRecord, 'assetId'>,
+    assetData: { blob: Blob; width: number; height: number },
+  ) => Promise<void>;
   onJumpToOrigin: (origin: NonNullable<BlockRecord['sourceOrigin']>) => void;
   onJumpToEndpoint: (endpoint: LinkEndpoint) => void;
   onOpenInNewTab?: (endpoint: LinkEndpoint) => void;
-  onCreateLinkFromItem?: (endpoint: LinkEndpoint, previewText: string) => void;
-  onPickLinkTarget?: (endpoint: LinkEndpoint, previewText: string) => void;
+  onCreateLinkFromItem?: (
+    endpoint: LinkEndpoint,
+    previewText: string,
+    pendingAnchor?: PdfAnchorRecord,
+  ) => void;
+  onPickLinkTarget?: (
+    endpoint: LinkEndpoint,
+    previewText: string,
+    pendingAnchor?: PdfAnchorRecord,
+  ) => void;
   onSendClipToStudy?: (payload: {
     sourceBookHash: string;
     sourcePageNumber: number;
@@ -373,6 +386,7 @@ export const AnnotatedPageBand: React.FC<AnnotatedPageBandProps> = ({
   onCreatePdfAnchor,
   onDeletePdfAnchor,
   onCreateClipAsset,
+  onCreateClipBlockWithAsset,
   onJumpToOrigin,
   onJumpToEndpoint,
   onOpenInNewTab,
@@ -530,7 +544,113 @@ export const AnnotatedPageBand: React.FC<AnnotatedPageBandProps> = ({
     return { minX, minY, maxX, maxY };
   }, [pageAnnotation.strokes, selectedStrokeIds, layout]);
 
-  // Redesenha traços salvos quando estiverem na janela visível e evita alocar canvas em páginas vazias
+  const staticCanvasSignatureRef = useRef<{
+    strokes: StrokeRecord[];
+    totalBandWidth: number;
+    pageHeightPx: number;
+    dpr: number;
+    rotation: number;
+    scale: number;
+    leftMarginWidthPx: number;
+    rightMarginWidthPx: number;
+    pageWidthPx: number;
+    smoothing: number;
+    pressureCurve: string;
+    useTilt: boolean;
+    appearanceMode: string;
+    marginBg: string;
+    accentColor: string;
+    selectionMinX: number | null;
+    selectionMinY: number | null;
+    selectionMaxX: number | null;
+    selectionMaxY: number | null;
+  } | null>(null);
+
+  const drawStaticStrokes = useCallback(
+    (
+      strokesToDraw: StrokeRecord[],
+      boundsOverride: typeof selectionBounds = selectionBounds,
+    ) => {
+      const canvas = staticCanvasRef.current;
+      if (!canvas) return;
+      const hasDrawableStatic =
+        shouldRender &&
+        showStrokes &&
+        (strokesToDraw.length > 0 || Boolean(boundsOverride));
+
+      if (!hasDrawableStatic) {
+        canvas.width = 0;
+        canvas.height = 0;
+        staticCanvasSignatureRef.current = null;
+        return;
+      }
+
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const w = Math.max(1, Math.floor(totalBandWidth));
+      const h = Math.max(1, Math.floor(pageHeightPx));
+      const targetW = Math.floor(w * dpr);
+      const targetH = Math.floor(h * dpr);
+      if (canvas.width !== targetW || canvas.height !== targetH) {
+        canvas.width = targetW;
+        canvas.height = targetH;
+        canvas.style.width = `${w}px`;
+        canvas.style.height = `${h}px`;
+      }
+
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, w, h);
+
+      for (const stroke of strokesToDraw) {
+        drawStrokeOnContext(
+          ctx,
+          stroke,
+          layout,
+          penSettings,
+          appearance,
+          marginPalette.bg,
+        );
+      }
+
+      if (boundsOverride) {
+        ctx.save();
+        ctx.strokeStyle = accentColor || '#C47F2C';
+        ctx.lineWidth = 1.5;
+        ctx.setLineDash([5, 4]);
+        const bw = boundsOverride.maxX - boundsOverride.minX;
+        const bh = boundsOverride.maxY - boundsOverride.minY;
+        ctx.strokeRect(boundsOverride.minX, boundsOverride.minY, bw, bh);
+        ctx.setLineDash([]);
+        const handles = [
+          [boundsOverride.minX, boundsOverride.minY],
+          [boundsOverride.maxX, boundsOverride.minY],
+          [boundsOverride.maxX, boundsOverride.maxY],
+          [boundsOverride.minX, boundsOverride.maxY],
+        ];
+        ctx.fillStyle = ctx.strokeStyle;
+        for (const [hx, hy] of handles) {
+          ctx.fillRect(hx - 4, hy - 4, 8, 8);
+        }
+        ctx.restore();
+      }
+    },
+    [
+      shouldRender,
+      showStrokes,
+      totalBandWidth,
+      pageHeightPx,
+      layout,
+      penSettings,
+      appearance,
+      marginPalette.bg,
+      accentColor,
+      selectionBounds,
+    ],
+  );
+
+  // Redesenha traços salvos quando estiverem na janela visível e evita alocar canvas em páginas vazias.
+  // Ignora re-renders causados por blocos/âncoras comparando os elementos do array de traços e a geometria.
   useEffect(() => {
     const canvas = staticCanvasRef.current;
     if (!canvas) return;
@@ -542,61 +662,60 @@ export const AnnotatedPageBand: React.FC<AnnotatedPageBandProps> = ({
     if (!hasDrawableStatic) {
       canvas.width = 0;
       canvas.height = 0;
+      staticCanvasSignatureRef.current = null;
       return;
     }
 
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const w = Math.max(1, Math.floor(totalBandWidth));
-    const h = Math.max(1, Math.floor(pageHeightPx));
-    canvas.width = Math.floor(w * dpr);
-    canvas.height = Math.floor(h * dpr);
-    canvas.style.width = `${w}px`;
-    canvas.style.height = `${h}px`;
+    const prev = staticCanvasSignatureRef.current;
+    const strokesUnchanged =
+      prev !== null &&
+      prev.strokes.length === pageAnnotation.strokes.length &&
+      prev.strokes.every((s, i) => s === pageAnnotation.strokes[i]);
+    const sameVisualSignature =
+      strokesUnchanged &&
+      prev.totalBandWidth === totalBandWidth &&
+      prev.pageHeightPx === pageHeightPx &&
+      prev.dpr === dpr &&
+      prev.rotation === layout.rotation &&
+      prev.scale === layout.scale &&
+      prev.leftMarginWidthPx === layout.leftMarginWidthPx &&
+      prev.rightMarginWidthPx === layout.rightMarginWidthPx &&
+      prev.pageWidthPx === layout.pageWidthPx &&
+      prev.smoothing === penSettings.smoothing &&
+      prev.pressureCurve === String(penSettings.pressureCurve) &&
+      prev.useTilt === Boolean(penSettings.useTilt) &&
+      prev.appearanceMode === appearance.mode &&
+      prev.marginBg === marginPalette.bg &&
+      prev.accentColor === accentColor &&
+      prev.selectionMinX === (selectionBounds?.minX ?? null) &&
+      prev.selectionMinY === (selectionBounds?.minY ?? null) &&
+      prev.selectionMaxX === (selectionBounds?.maxX ?? null) &&
+      prev.selectionMaxY === (selectionBounds?.maxY ?? null);
 
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.clearRect(0, 0, w, h);
+    if (sameVisualSignature) return;
 
-    for (const stroke of pageAnnotation.strokes) {
-      drawStrokeOnContext(
-        ctx,
-        stroke,
-        layout,
-        penSettings,
-        appearance,
-        marginPalette.bg,
-      );
-    }
-
-    if (selectionBounds) {
-      ctx.save();
-      ctx.strokeStyle =
-        getComputedStyle(document.documentElement)
-          .getPropertyValue('--kt-accent')
-          .trim() || '#C47F2C';
-      ctx.lineWidth = 1.5;
-      ctx.setLineDash([5, 4]);
-      const bw = selectionBounds.maxX - selectionBounds.minX;
-      const bh = selectionBounds.maxY - selectionBounds.minY;
-      ctx.strokeRect(selectionBounds.minX, selectionBounds.minY, bw, bh);
-      ctx.setLineDash([]);
-      const handles = [
-        [selectionBounds.minX, selectionBounds.minY],
-        [selectionBounds.maxX, selectionBounds.minY],
-        [selectionBounds.maxX, selectionBounds.maxY],
-        [selectionBounds.minX, selectionBounds.maxY],
-      ];
-      ctx.fillStyle = ctx.strokeStyle;
-      for (const [hx, hy] of handles) {
-        ctx.fillRect(hx - 4, hy - 4, 8, 8);
-      }
-      ctx.restore();
-    }
-
-    return () => {
-      canvas.width = 0;
-      canvas.height = 0;
+    drawStaticStrokes(pageAnnotation.strokes, selectionBounds);
+    staticCanvasSignatureRef.current = {
+      strokes: pageAnnotation.strokes,
+      totalBandWidth,
+      pageHeightPx,
+      dpr,
+      rotation: layout.rotation,
+      scale: layout.scale,
+      leftMarginWidthPx: layout.leftMarginWidthPx,
+      rightMarginWidthPx: layout.rightMarginWidthPx,
+      pageWidthPx: layout.pageWidthPx,
+      smoothing: penSettings.smoothing,
+      pressureCurve: String(penSettings.pressureCurve),
+      useTilt: Boolean(penSettings.useTilt),
+      appearanceMode: appearance.mode,
+      marginBg: marginPalette.bg,
+      accentColor,
+      selectionMinX: selectionBounds?.minX ?? null,
+      selectionMinY: selectionBounds?.minY ?? null,
+      selectionMaxX: selectionBounds?.maxX ?? null,
+      selectionMaxY: selectionBounds?.maxY ?? null,
     };
   }, [
     shouldRender,
@@ -610,8 +729,22 @@ export const AnnotatedPageBand: React.FC<AnnotatedPageBandProps> = ({
     penSettings.useTilt,
     appearance.mode,
     marginPalette.bg,
+    accentColor,
     selectionBounds,
+    drawStaticStrokes,
   ]);
+
+  // Libera buffer GPU/RAM apenas ao desmontar ou sair da janela visível
+  useEffect(() => {
+    const canvas = staticCanvasRef.current;
+    return () => {
+      if (canvas) {
+        canvas.width = 0;
+        canvas.height = 0;
+      }
+      staticCanvasSignatureRef.current = null;
+    };
+  }, []);
 
   // Mantém liveCanvas com 0x0 em repouso para economizar memória de RAM/GPU
   const ensureLiveCanvasSized = useCallback(() => {
@@ -889,6 +1022,18 @@ export const AnnotatedPageBand: React.FC<AnnotatedPageBandProps> = ({
     return () => container.removeEventListener('ktava-pinch-start', onPinchStart);
   }, [scrollContainerRef, renderLiveOverlay]);
 
+  const activeBookHashRef = useRef(bookHash);
+  activeBookHashRef.current = bookHash;
+  const activePageNumberRef = useRef(pageNumber);
+  activePageNumberRef.current = pageNumber;
+  const isBandMountedRef = useRef(true);
+  useEffect(() => {
+    isBandMountedRef.current = true;
+    return () => {
+      isBandMountedRef.current = false;
+    };
+  }, []);
+
   const placeClipBlockInMargin = useCallback(
     async (params: {
       normRect: NormRect;
@@ -899,6 +1044,13 @@ export const AnnotatedPageBand: React.FC<AnnotatedPageBandProps> = ({
       pageBandTop?: number;
     }) => {
       if (readOnly || isCreatingClip) return;
+      const reqBookHash = bookHash;
+      const reqPageNumber = pageNumber;
+      const isStillCurrent = () =>
+        isBandMountedRef.current &&
+        activeBookHashRef.current === reqBookHash &&
+        activePageNumberRef.current === reqPageNumber;
+
       setIsCreatingClip(true);
       try {
         const zone: AnnotationZone =
@@ -917,13 +1069,14 @@ export const AnnotatedPageBand: React.FC<AnnotatedPageBandProps> = ({
           try {
             excerptText = await extractTextInNormalizedRect({
               pdf,
-              pageNumber,
+              pageNumber: reqPageNumber,
               normRect: params.normRect,
               rotation: layout.rotation,
             });
           } catch {
             excerptText = '';
           }
+          if (!isStillCurrent()) return;
         }
 
         const now = Date.now();
@@ -976,30 +1129,27 @@ export const AnnotatedPageBand: React.FC<AnnotatedPageBandProps> = ({
             text: excerptText.trim(),
             fontSize: 13,
             sourceOrigin: {
-              contentHash: bookHash,
-              pageNumber,
+              contentHash: reqBookHash,
+              pageNumber: reqPageNumber,
               rect: params.normRect,
               excerptText: excerptText.trim(),
             },
             createdAt: now,
             updatedAt: now,
           };
-          onCreateBlock(pageNumber, newBlock, true);
+          onCreateBlock(reqPageNumber, newBlock, true);
           setClipDraft(null);
           return;
         }
 
         const captured = await captureClipImageFromPage({
           pdf,
-          pageNumber,
+          pageNumber: reqPageNumber,
           normRect: params.normRect,
           rotation: layout.rotation,
         });
-        const assetId = await onCreateClipAsset(
-          captured.blob,
-          captured.width,
-          captured.height,
-        );
+        if (!isStillCurrent()) return;
+
         const aspect = captured.height / Math.max(1, captured.width);
         const blockH = Math.min(
           Math.max(76, Math.round(defaultW * aspect) + 26),
@@ -1038,7 +1188,7 @@ export const AnnotatedPageBand: React.FC<AnnotatedPageBandProps> = ({
           zone,
           layout,
         );
-        const newBlock: BlockRecord = {
+        const baseBlock: Omit<BlockRecord, 'assetId'> = {
           id: makeId('blk'),
           kind: 'clip',
           zone,
@@ -1046,29 +1196,51 @@ export const AnnotatedPageBand: React.FC<AnnotatedPageBandProps> = ({
           y: norm.y,
           width: norm.width,
           height: norm.height,
-          assetId,
           sourceOrigin: {
-            contentHash: bookHash,
-            pageNumber,
+            contentHash: reqBookHash,
+            pageNumber: reqPageNumber,
             rect: params.normRect,
             excerptText: excerptText.trim() || undefined,
           },
           createdAt: now,
           updatedAt: now,
         };
-        onCreateBlock(pageNumber, newBlock, false);
+
+        if (onCreateClipBlockWithAsset) {
+          await onCreateClipBlockWithAsset(reqPageNumber, baseBlock, {
+            blob: captured.blob,
+            width: captured.width,
+            height: captured.height,
+          });
+          if (!isStillCurrent()) return;
+          setClipDraft(null);
+          return;
+        }
+
+        const assetId = await onCreateClipAsset(
+          captured.blob,
+          captured.width,
+          captured.height,
+        );
+        if (!isStillCurrent()) return;
+
+        onCreateBlock(reqPageNumber, { ...baseBlock, assetId }, false);
         setClipDraft(null);
       } finally {
-        setIsCreatingClip(false);
+        if (isBandMountedRef.current) {
+          setIsCreatingClip(false);
+        }
       }
     },
     [
+      readOnly,
       isCreatingClip,
       layout,
       pdf,
       pageNumber,
       bookHash,
       onCreateClipAsset,
+      onCreateClipBlockWithAsset,
       onCreateBlock,
     ],
   );
@@ -1179,7 +1351,8 @@ export const AnnotatedPageBand: React.FC<AnnotatedPageBandProps> = ({
         state.workingStrokes = next;
         latestStrokesRef.current = next;
         state.didMutate = true;
-        onCommitStrokesChange(pageNumber, next);
+        staticCanvasSignatureRef.current = null;
+        drawStaticStrokes(next, selectionBounds);
       }
       return;
     }
@@ -1204,7 +1377,8 @@ export const AnnotatedPageBand: React.FC<AnnotatedPageBandProps> = ({
         state.workingStrokes = next;
         latestStrokesRef.current = next;
         state.didMutate = true;
-        onCommitStrokesChange(pageNumber, next);
+        staticCanvasSignatureRef.current = null;
+        drawStaticStrokes(next, selectionBounds);
       }
       return;
     }
@@ -1246,7 +1420,7 @@ export const AnnotatedPageBand: React.FC<AnnotatedPageBandProps> = ({
           state.mode = 'resize-selection';
           state.resizeAnchor = { x: cornerHit.ax, y: cornerHit.ay };
           state.initialBounds = { ...selectionBounds };
-          state.workingStrokes = [...pageAnnotation.strokes];
+          state.workingStrokes = [...latestStrokesRef.current];
           return;
         }
         if (
@@ -1256,7 +1430,7 @@ export const AnnotatedPageBand: React.FC<AnnotatedPageBandProps> = ({
           pos.y <= selectionBounds.maxY
         ) {
           state.mode = 'move-selection';
-          state.workingStrokes = [...pageAnnotation.strokes];
+          state.workingStrokes = [...latestStrokesRef.current];
           return;
         }
       }
@@ -1358,8 +1532,10 @@ export const AnnotatedPageBand: React.FC<AnnotatedPageBandProps> = ({
       );
       if (next.length !== state.workingStrokes.length) {
         state.workingStrokes = next;
+        latestStrokesRef.current = next;
         state.didMutate = true;
-        onCommitStrokesChange(pageNumber, next);
+        staticCanvasSignatureRef.current = null;
+        drawStaticStrokes(next, selectionBounds);
       }
       return;
     }
@@ -1380,8 +1556,10 @@ export const AnnotatedPageBand: React.FC<AnnotatedPageBandProps> = ({
         next.some((s, i) => s !== state.workingStrokes![i])
       ) {
         state.workingStrokes = next;
+        latestStrokesRef.current = next;
         state.didMutate = true;
-        onCommitStrokesChange(pageNumber, next);
+        staticCanvasSignatureRef.current = null;
+        drawStaticStrokes(next, selectionBounds);
       }
       return;
     }
@@ -1395,7 +1573,7 @@ export const AnnotatedPageBand: React.FC<AnnotatedPageBandProps> = ({
     if (state.mode === 'move-selection') {
       const dx = pos.x - state.startBand.x;
       const dy = pos.y - state.startBand.y;
-      state.workingStrokes = pageAnnotation.strokes.map((st) =>
+      state.workingStrokes = latestStrokesRef.current.map((st) =>
         selectedStrokeIds.includes(st.id)
           ? transformStrokeInBand(st, layout, (bx, by) => ({
               x: bx + dx,
@@ -1416,7 +1594,7 @@ export const AnnotatedPageBand: React.FC<AnnotatedPageBandProps> = ({
       const curH = Math.max(12, Math.abs(pos.y - anchor.y));
       const sx = curW / origW;
       const sy = curH / origH;
-      state.workingStrokes = pageAnnotation.strokes.map((st) =>
+      state.workingStrokes = latestStrokesRef.current.map((st) =>
         selectedStrokeIds.includes(st.id)
           ? transformStrokeInBand(st, layout, (bx, by) => ({
               x: anchor.x + (bx - anchor.x) * sx,
@@ -1627,7 +1805,10 @@ export const AnnotatedPageBand: React.FC<AnnotatedPageBandProps> = ({
     }
 
     if (
-      (state.mode === 'move-selection' || state.mode === 'resize-selection') &&
+      (state.mode === 'erase-stroke' ||
+        state.mode === 'erase-area' ||
+        state.mode === 'move-selection' ||
+        state.mode === 'resize-selection') &&
       state.workingStrokes &&
       state.didMutate
     ) {
@@ -2333,7 +2514,6 @@ export const AnnotatedPageBand: React.FC<AnnotatedPageBandProps> = ({
                       excerpt: textSelection.text,
                       createdAt: Date.now(),
                     };
-                    onCreatePdfAnchor(pageNumber, anchor);
                     onPickLinkTarget(
                       {
                         bookHash,
@@ -2342,6 +2522,7 @@ export const AnnotatedPageBand: React.FC<AnnotatedPageBandProps> = ({
                         itemId: anchor.id,
                       },
                       textSelection.text,
+                      anchor,
                     );
                     setTextSelection(null);
                     window.getSelection()?.removeAllRanges();
@@ -2368,7 +2549,6 @@ export const AnnotatedPageBand: React.FC<AnnotatedPageBandProps> = ({
                         excerpt: textSelection.text,
                         createdAt: Date.now(),
                       };
-                      onCreatePdfAnchor(pageNumber, anchor);
                       onCreateLinkFromItem(
                         {
                           bookHash,
@@ -2377,6 +2557,7 @@ export const AnnotatedPageBand: React.FC<AnnotatedPageBandProps> = ({
                           itemId: anchor.id,
                         },
                         textSelection.text,
+                        anchor,
                       );
                       setTextSelection(null);
                       window.getSelection()?.removeAllRanges();
@@ -2468,7 +2649,6 @@ export const AnnotatedPageBand: React.FC<AnnotatedPageBandProps> = ({
                             excerpt: clipDraft.excerptText.trim() || undefined,
                             createdAt: Date.now(),
                           };
-                          onCreatePdfAnchor(pageNumber, anchor);
                           onPickLinkTarget(
                             {
                               bookHash,
@@ -2478,6 +2658,7 @@ export const AnnotatedPageBand: React.FC<AnnotatedPageBandProps> = ({
                             },
                             clipDraft.excerptText.trim() ||
                               `Região na p.${pageNumber}`,
+                            anchor,
                           );
                           setClipDraft(null);
                         }}
@@ -2584,7 +2765,6 @@ export const AnnotatedPageBand: React.FC<AnnotatedPageBandProps> = ({
                                   clipDraft.excerptText.trim() || undefined,
                                 createdAt: Date.now(),
                               };
-                              onCreatePdfAnchor(pageNumber, anchor);
                               onCreateLinkFromItem(
                                 {
                                   bookHash,
@@ -2594,6 +2774,7 @@ export const AnnotatedPageBand: React.FC<AnnotatedPageBandProps> = ({
                                 },
                                 clipDraft.excerptText.trim() ||
                                   `Região na p.${pageNumber}`,
+                                anchor,
                               );
                               setClipDraft(null);
                             }}
@@ -2729,7 +2910,6 @@ export const AnnotatedPageBand: React.FC<AnnotatedPageBandProps> = ({
                             excerpt: clipDraft.excerptText.trim() || undefined,
                             createdAt: Date.now(),
                           };
-                          onCreatePdfAnchor(pageNumber, anchor);
                           onCreateLinkFromItem(
                             {
                               bookHash,
@@ -2739,6 +2919,7 @@ export const AnnotatedPageBand: React.FC<AnnotatedPageBandProps> = ({
                             },
                             clipDraft.excerptText.trim() ||
                               `Trecho na p.${pageNumber}`,
+                            anchor,
                           );
                           setClipDraft(null);
                         }}

@@ -292,12 +292,17 @@ export function createEmptyAnnotationSummary(): BookAnnotationSummary {
   };
 }
 
-export function buildBookAnnotationSummaries(
-  pageAnnotations: PageAnnotationRecord[],
-  links: LinkRecord[],
-): Map<string, BookAnnotationSummary> {
+export interface BookAnnotationStatsSnapshot {
+  summaries: Map<string, BookAnnotationSummary>;
+  nonEmptyPagesCount: number;
+  linksCount: number;
+}
+
+export function createBookAnnotationSummaryAccumulator() {
   const map = new Map<string, BookAnnotationSummary>();
   const colorsByBook = new Map<string, Set<string>>();
+  let nonEmptyPagesCount = 0;
+  let linksCount = 0;
 
   const ensure = (hash: string): BookAnnotationSummary => {
     let s = map.get(hash);
@@ -309,54 +314,81 @@ export function buildBookAnnotationSummaries(
     return s;
   };
 
-  for (const ann of pageAnnotations) {
-    const strokesCount = ann.strokes.length;
-    const blocksCount = ann.blocks.length;
-    const anchorsCount = ann.pdfAnchors.length;
-    const pageTotal = strokesCount + blocksCount + anchorsCount;
-    if (pageTotal === 0) continue;
+  return {
+    addPageAnnotation(ann: PageAnnotationRecord): void {
+      const strokesCount = ann.strokes.length;
+      const blocksCount = ann.blocks.length;
+      const anchorsCount = ann.pdfAnchors.length;
+      const pageTotal = strokesCount + blocksCount + anchorsCount;
+      if (pageTotal === 0) return;
 
-    const summary = ensure(ann.contentHash);
-    summary.annotatedPagesCount += 1;
-    summary.strokesCount += strokesCount;
-    summary.blocksCount += blocksCount;
-    summary.anchorsCount += anchorsCount;
-    summary.totalCount += pageTotal;
+      nonEmptyPagesCount += 1;
+      const summary = ensure(ann.contentHash);
+      summary.annotatedPagesCount += 1;
+      summary.strokesCount += strokesCount;
+      summary.blocksCount += blocksCount;
+      summary.anchorsCount += anchorsCount;
+      summary.totalCount += pageTotal;
 
-    if (
-      summary.firstAnnotatedPage === null ||
-      ann.pageNumber < summary.firstAnnotatedPage
-    ) {
-      summary.firstAnnotatedPage = ann.pageNumber;
-    }
+      if (
+        summary.firstAnnotatedPage === null ||
+        ann.pageNumber < summary.firstAnnotatedPage
+      ) {
+        summary.firstAnnotatedPage = ann.pageNumber;
+      }
 
-    const colorSet = colorsByBook.get(ann.contentHash)!;
-    if (colorSet.size < 4) {
-      for (const stroke of ann.strokes) {
-        if (stroke.color && stroke.color !== 'auto' && /^#[0-9a-f]{3,8}$/i.test(stroke.color)) {
-          colorSet.add(stroke.color);
-          if (colorSet.size >= 4) break;
+      const colorSet = colorsByBook.get(ann.contentHash)!;
+      if (colorSet.size < 4) {
+        for (const stroke of ann.strokes) {
+          if (
+            stroke.color &&
+            stroke.color !== 'auto' &&
+            /^#[0-9a-f]{3,8}$/i.test(stroke.color)
+          ) {
+            colorSet.add(stroke.color);
+            if (colorSet.size >= 4) break;
+          }
         }
       }
-    }
-  }
+    },
 
+    addLink(link: LinkRecord): void {
+      linksCount += 1;
+      const fromHash = link.from.bookHash;
+      const toHash = link.to.bookHash;
+      const fromSummary = ensure(fromHash);
+      fromSummary.linksCount += 1;
+      fromSummary.totalCount += 1;
+      if (toHash !== fromHash) {
+        const toSummary = ensure(toHash);
+        toSummary.linksCount += 1;
+        toSummary.totalCount += 1;
+      }
+    },
+
+    finalize(): BookAnnotationStatsSnapshot {
+      for (const [hash, summary] of map.entries()) {
+        summary.sampleColors = Array.from(colorsByBook.get(hash) ?? []);
+      }
+      return {
+        summaries: map,
+        nonEmptyPagesCount,
+        linksCount,
+      };
+    },
+  };
+}
+
+export function buildBookAnnotationSummaries(
+  pageAnnotations: PageAnnotationRecord[],
+  links: LinkRecord[],
+): Map<string, BookAnnotationSummary> {
+  const acc = createBookAnnotationSummaryAccumulator();
+  for (const ann of pageAnnotations) {
+    acc.addPageAnnotation(ann);
+  }
   for (const link of links) {
-    const fromHash = link.from.bookHash;
-    const toHash = link.to.bookHash;
-    const fromSummary = ensure(fromHash);
-    fromSummary.linksCount += 1;
-    fromSummary.totalCount += 1;
-    if (toHash !== fromHash) {
-      const toSummary = ensure(toHash);
-      toSummary.linksCount += 1;
-      toSummary.totalCount += 1;
-    }
+    acc.addLink(link);
   }
-
-  for (const [hash, summary] of map.entries()) {
-    summary.sampleColors = Array.from(colorsByBook.get(hash) ?? []);
-  }
-
-  return map;
+  return acc.finalize().summaries;
 }

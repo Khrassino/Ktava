@@ -449,4 +449,6 @@ export interface LinkCreationSession {
   pickMode: LinkPickTargetKind;
   candidateTarget: LinkEndpoint | null;
   candidatePreview?: string;
+  pendingSourceAnchor?: PdfAnchorRecord | null;
+  pendingTargetAnchor?: PdfAnchorRecord | null;
 }

@@ -42,7 +42,6 @@ import {
 } from '../core/homeSections';
 import {
   ADD_IMPORT_PRESETS,
-  buildBookAnnotationSummaries,
   type AddImportPresetId,
 } from '../core/notebookStyle';
 import {
@@ -64,8 +63,7 @@ import { useBookDrag } from '../hooks/useBookDrag';
 import { useSearchIndexerSnapshot } from '../hooks/useSearchIndexerSnapshot';
 import { searchIndexer } from '../pdf/searchIndexer';
 import {
-  loadAllLinks,
-  loadAllPageAnnotations,
+  loadAnnotationStatsSummary,
   searchLibraryIndex,
   type LibraryTextSearchHit,
 } from '../storage/db';
@@ -256,22 +254,15 @@ export const LibraryHome: React.FC<LibraryHomeProps> = ({
 
   useEffect(() => {
     let cancelled = false;
-    void Promise.all([loadAllPageAnnotations(), loadAllLinks()]).then(
-      ([anns, links]) => {
+    void loadAnnotationStatsSummary().then(
+      ({ summaries, nonEmptyPagesCount, linksCount }) => {
         if (cancelled) return;
-        const summaries = buildBookAnnotationSummaries(anns, links);
         const hashSet = new Set<string>(summaries.keys());
-        let nonEmptyPages = 0;
-        for (const a of anns) {
-          if (a.strokes.length > 0 || a.blocks.length > 0 || a.pdfAnchors.length > 0) {
-            nonEmptyPages++;
-          }
-        }
         setAnnotationSummaries(summaries);
         setAnnotatedBookHashes(hashSet);
         setBackupActivityCounts({
-          annotatedPagesCount: nonEmptyPages,
-          linksCount: links.length,
+          annotatedPagesCount: nonEmptyPagesCount,
+          linksCount,
         });
       },
     );

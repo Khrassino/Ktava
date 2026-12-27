@@ -5,6 +5,7 @@ import type {
   CollectionRecord,
   LinkRecord,
   PageAnnotationRecord,
+  PdfAnchorRecord,
   PdfStorageMode,
   SearchIndexPageRecord,
   WorkspaceSessionState,
@@ -19,6 +20,10 @@ import {
   createDefaultPenAndMarginSettings,
 } from '../core/homeSections';
 import {
+  createBookAnnotationSummaryAccumulator,
+  type BookAnnotationStatsSnapshot,
+} from '../core/notebookStyle';
+import {
   aggregateBookStorageBreakdowns,
   estimateJsonBytes,
   type StorageOverviewReport,
@@ -32,6 +37,7 @@ import {
   type PdfStorageSource,
   type SkippedPdfSource,
 } from '../core/pdfIntegrity';
+import { recordDiagnostic } from '../core/diagnostics';
 
 const ROLLBACK_TEMP_PREFIX = '__ktava_rb_';
 
@@ -40,13 +46,31 @@ const DB_VERSION = 2;
 const OPFS_DIR_NAME = 'ktava-pdfs';
 
 let dbPromise: Promise<IDBDatabase> | null = null;
+let activeDb: IDBDatabase | null = null;
+
+function resetDbConnection(db?: IDBDatabase): void {
+  if (!db || activeDb === db) {
+    activeDb = null;
+    dbPromise = null;
+  }
+}
 
 function openDb(): Promise<IDBDatabase> {
   if (dbPromise) return dbPromise;
   dbPromise = new Promise((resolve, reject) => {
-    const req = indexedDB.open(DB_NAME, DB_VERSION);
-    req.onupgradeneeded = () => {
+    let req: IDBOpenDBRequest;
+    try {
+      req = indexedDB.open(DB_NAME, DB_VERSION);
+    } catch (err) {
+      dbPromise = null;
+      reject(err);
+      return;
+    }
+
+    req.onupgradeneeded = (event) => {
       const db = req.result;
+      const oldVersion = event.oldVersion ?? 0;
+
       if (!db.objectStoreNames.contains('books')) {
         db.createObjectStore('books', { keyPath: 'contentHash' });
       }
@@ -79,16 +103,56 @@ function openDb(): Promise<IDBDatabase> {
         linkStore.createIndex('byToBook', 'to.bookHash', { unique: false });
       }
       // Etapa 5: índice de busca por página [contentHash, pageNumber]
-      if (db.objectStoreNames.contains('searchIndex')) {
+      // Preserva searchIndex em upgrades futuros (>= v2) em vez de apagá-lo incondicionalmente.
+      if (!db.objectStoreNames.contains('searchIndex')) {
+        const searchStore = db.createObjectStore('searchIndex', {
+          keyPath: ['contentHash', 'pageNumber'],
+        });
+        searchStore.createIndex('byBook', 'contentHash', { unique: false });
+      } else if (oldVersion > 0 && oldVersion < 2) {
         db.deleteObjectStore('searchIndex');
+        const searchStore = db.createObjectStore('searchIndex', {
+          keyPath: ['contentHash', 'pageNumber'],
+        });
+        searchStore.createIndex('byBook', 'contentHash', { unique: false });
       }
-      const searchStore = db.createObjectStore('searchIndex', {
-        keyPath: ['contentHash', 'pageNumber'],
-      });
-      searchStore.createIndex('byBook', 'contentHash', { unique: false });
     };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
+
+    req.onblocked = () => {
+      recordDiagnostic(
+        'storage-error',
+        'Abertura do banco local bloqueada por outra aba ou conexão.',
+        { context: { dbName: DB_NAME, targetVersion: DB_VERSION } },
+      );
+    };
+
+    req.onsuccess = () => {
+      const db = req.result;
+      activeDb = db;
+      db.onclose = () => {
+        resetDbConnection(db);
+        recordDiagnostic(
+          'storage-error',
+          'Conexão do banco local foi encerrada inesperadamente.',
+          { context: { dbName: DB_NAME } },
+        );
+      };
+      db.onversionchange = () => {
+        try {
+          db.close();
+        } finally {
+          resetDbConnection(db);
+        }
+      };
+      resolve(db);
+    };
+
+    req.onerror = () => {
+      resetDbConnection();
+      reject(
+        req.error ?? new DOMException('Falha ao abrir IndexedDB', 'UnknownError'),
+      );
+    };
   });
   return dbPromise;
 }
@@ -103,8 +167,15 @@ function idbReq<T>(req: IDBRequest<T>): Promise<T> {
 function txDone(tx: IDBTransaction): Promise<void> {
   return new Promise((resolve, reject) => {
     tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-    tx.onabort = () => reject(tx.error);
+    tx.onerror = () =>
+      reject(
+        tx.error ??
+          new DOMException('Erro na transação IndexedDB', 'UnknownError'),
+      );
+    tx.onabort = () =>
+      reject(
+        tx.error ?? new DOMException('Transação IndexedDB abortada', 'AbortError'),
+      );
   });
 }
 
@@ -283,6 +354,15 @@ export async function loadAllBooks(): Promise<BookRecord[]> {
   return all ?? [];
 }
 
+export async function loadBook(contentHash: string): Promise<BookRecord | null> {
+  const db = await openDb();
+  const tx = db.transaction('books', 'readonly');
+  const book = await idbReq<BookRecord | undefined>(
+    tx.objectStore('books').get(contentHash),
+  );
+  return book ?? null;
+}
+
 export async function saveBook(book: BookRecord): Promise<void> {
   const db = await openDb();
   const tx = db.transaction('books', 'readwrite');
@@ -290,10 +370,35 @@ export async function saveBook(book: BookRecord): Promise<void> {
   await txDone(tx);
 }
 
+/**
+ * Atualiza parcialmente um BookRecord dentro de uma única transação readwrite,
+ * evitando que gravações completas antigas sobrescrevam metadados concorrentes
+ * (como sumário manual, renomeações ou regras de numeração).
+ */
+export async function patchBook(
+  contentHash: string,
+  updater: (current: BookRecord) => BookRecord,
+): Promise<BookRecord | null> {
+  const db = await openDb();
+  const tx = db.transaction('books', 'readwrite');
+  const store = tx.objectStore('books');
+  const done = txDone(tx);
+  const current = await idbReq<BookRecord | undefined>(store.get(contentHash));
+  if (!current) {
+    await done;
+    return null;
+  }
+  const updated = updater(current);
+  store.put(updated);
+  await done;
+  return updated;
+}
+
 export async function removeBookFromLibrary(contentHash: string): Promise<void> {
   const db = await openDb();
+  // pageAnnotations e links não são alterados aqui (preservados para reimportação).
   const tx = db.transaction(
-    ['books', 'fileHandles', 'pdfBlobs', 'pageAnnotations', 'searchIndex'],
+    ['books', 'fileHandles', 'pdfBlobs', 'searchIndex'],
     'readwrite',
   );
   tx.objectStore('books').delete(contentHash);
@@ -307,7 +412,16 @@ export async function removeBookFromLibrary(contentHash: string): Promise<void> 
   }
   // Mantém pageAnnotations e links caso o mesmo PDF (mesmo hash) seja reimportado no futuro.
   await txDone(tx);
-  await deletePdfFromOpfs(contentHash);
+  await deletePdfFromOpfs(contentHash, (err) => {
+    recordDiagnostic(
+      'storage-error',
+      'Falha ao remover cópia do PDF no OPFS após remover livro da biblioteca.',
+      {
+        stack: err instanceof Error ? err.stack : undefined,
+        context: { contentHash },
+      },
+    );
+  });
 }
 
 export async function loadCollections(): Promise<CollectionRecord[]> {
@@ -507,27 +621,129 @@ export async function loadPageAnnotation(
   };
 }
 
+function resolveLogicalUpdatedAt(updatedAt: number): number {
+  return Number.isFinite(updatedAt) && updatedAt > 0 ? updatedAt : Date.now();
+}
+
+function applyPageAnnotationWrite(
+  store: IDBObjectStore,
+  record: PageAnnotationRecord,
+  tx: IDBTransaction,
+  callbacks?: {
+    onSyncError?: (err: unknown) => void;
+    onWillApply?: () => void;
+    onApplied?: (applied: boolean) => void;
+  },
+): void {
+  const nextUpdatedAt = resolveLogicalUpdatedAt(record.updatedAt);
+  const isEmpty =
+    record.strokes.length === 0 &&
+    record.blocks.length === 0 &&
+    record.pdfAnchors.length === 0;
+  const getReq = store.get([record.contentHash, record.pageNumber]);
+  getReq.onsuccess = () => {
+    try {
+      const existing = getReq.result as PageAnnotationRecord | undefined;
+      if (
+        existing &&
+        Number.isFinite(existing.updatedAt) &&
+        existing.updatedAt > nextUpdatedAt
+      ) {
+        // Ignora escrita logicamente mais antiga para impedir regressão fora de ordem
+        // e evita mutações acopladas (links/assets) via onWillApply.
+        callbacks?.onApplied?.(false);
+        return;
+      }
+      callbacks?.onWillApply?.();
+      if (isEmpty) {
+        store.delete([record.contentHash, record.pageNumber]);
+      } else {
+        store.put({
+          ...record,
+          updatedAt: nextUpdatedAt,
+        });
+      }
+      callbacks?.onApplied?.(true);
+    } catch (err) {
+      callbacks?.onSyncError?.(err);
+      try {
+        tx.abort();
+      } catch {
+        // Transação já pode estar abortada
+      }
+    }
+  };
+}
+
+export async function savePageAnnotationWithStatus(
+  record: PageAnnotationRecord,
+): Promise<{ applied: boolean }> {
+  const db = await openDb();
+  const tx = db.transaction('pageAnnotations', 'readwrite');
+  const store = tx.objectStore('pageAnnotations');
+  let syncError: unknown = null;
+  let applied = false;
+  applyPageAnnotationWrite(store, record, tx, {
+    onSyncError: (err) => {
+      syncError = err;
+    },
+    onApplied: (wasApplied) => {
+      applied = wasApplied;
+    },
+  });
+  try {
+    await txDone(tx);
+    return { applied };
+  } catch (err) {
+    throw syncError ?? err;
+  }
+}
+
 export async function savePageAnnotation(
   record: PageAnnotationRecord,
 ): Promise<void> {
+  await savePageAnnotationWithStatus(record);
+}
+
+/**
+ * Grava uma página de anotações e aplica adições/exclusões de ligações em uma
+ * única transação atômica multi-store (pageAnnotations + links).
+ * Caso a gravação da página seja ignorada como logicamente mais antiga,
+ * nenhuma mutação de link é aplicada.
+ */
+export async function savePageAnnotationWithLinks(
+  record: PageAnnotationRecord,
+  linksToUpsert: LinkRecord[],
+  linkIdsToDelete: string[],
+): Promise<{ applied: boolean }> {
   const db = await openDb();
-  const tx = db.transaction('pageAnnotations', 'readwrite');
-  if (
-    record.strokes.length === 0 &&
-    record.blocks.length === 0 &&
-    record.pdfAnchors.length === 0
-  ) {
-    tx.objectStore('pageAnnotations').delete([
-      record.contentHash,
-      record.pageNumber,
-    ]);
-  } else {
-    tx.objectStore('pageAnnotations').put({
-      ...record,
-      updatedAt: Date.now(),
-    });
+  const tx = db.transaction(['pageAnnotations', 'links'], 'readwrite');
+  const paStore = tx.objectStore('pageAnnotations');
+  const linkStore = tx.objectStore('links');
+  let syncError: unknown = null;
+  let applied = false;
+  applyPageAnnotationWrite(paStore, record, tx, {
+    onSyncError: (err) => {
+      syncError = err;
+    },
+    onWillApply: () => {
+      for (const id of linkIdsToDelete) {
+        linkStore.delete(id);
+      }
+      for (const link of linksToUpsert) {
+        linkStore.put(link);
+      }
+    },
+    onApplied: (wasApplied) => {
+      applied = wasApplied;
+    },
+  });
+  try {
+    await txDone(tx);
+    return { applied };
+  } catch (err) {
+    throw syncError ?? err;
   }
-  await txDone(tx);
 }
 
 export async function loadLinksForBook(
@@ -603,6 +819,168 @@ export async function deleteAsset(id: string): Promise<void> {
   await txDone(tx);
 }
 
+/**
+ * Grava uma página de anotações e um AssetRecord em uma única transação
+ * atômica multi-store (pageAnnotations + assets). Se a gravação da página
+ * falhar ou for ignorada como logicamente mais antiga, nenhum asset órfão é gravado.
+ */
+export async function savePageAnnotationWithAsset(
+  record: PageAnnotationRecord,
+  asset: AssetRecord,
+): Promise<{ applied: boolean }> {
+  const db = await openDb();
+  const tx = db.transaction(['pageAnnotations', 'assets'], 'readwrite');
+  const paStore = tx.objectStore('pageAnnotations');
+  const assetStore = tx.objectStore('assets');
+  let syncError: unknown = null;
+  let applied = false;
+  applyPageAnnotationWrite(paStore, record, tx, {
+    onSyncError: (err) => {
+      syncError = err;
+    },
+    onWillApply: () => {
+      assetStore.put(asset);
+    },
+    onApplied: (wasApplied) => {
+      applied = wasApplied;
+    },
+  });
+  try {
+    await txDone(tx);
+    return { applied };
+  } catch (err) {
+    throw syncError ?? err;
+  }
+}
+
+export interface PendingAnchorCommit {
+  contentHash: string;
+  pageNumber: number;
+  anchor: PdfAnchorRecord;
+}
+
+/**
+ * Confirma um LinkRecord junto com âncoras pendentes ainda não persistidas
+ * em uma única transação atômica multi-store (pageAnnotations + links).
+ * Retorna os registros de página atualizados para sincronizar memória e abas.
+ */
+export async function saveLinkWithAnchors(
+  link: LinkRecord,
+  pendingAnchors: PendingAnchorCommit[],
+): Promise<PageAnnotationRecord[]> {
+  const db = await openDb();
+  const tx = db.transaction(['pageAnnotations', 'links'], 'readwrite');
+  const paStore = tx.objectStore('pageAnnotations');
+  const linkStore = tx.objectStore('links');
+  const done = txDone(tx);
+  // Evita unhandledRejection caso uma chamada síncrona lance erro antes de `await done`
+  done.catch(() => {});
+
+  // Agrupa âncoras por (contentHash, pageNumber)
+  const grouped = new Map<string, { contentHash: string; pageNumber: number; anchors: PdfAnchorRecord[] }>();
+  for (const item of pendingAnchors) {
+    const k = `${item.contentHash}:${item.pageNumber}`;
+    let entry = grouped.get(k);
+    if (!entry) {
+      entry = { contentHash: item.contentHash, pageNumber: item.pageNumber, anchors: [] };
+      grouped.set(k, entry);
+    }
+    if (!entry.anchors.some((a) => a.id === item.anchor.id)) {
+      entry.anchors.push(item.anchor);
+    }
+  }
+
+  const updatedPages: PageAnnotationRecord[] = [];
+  for (const group of grouped.values()) {
+    const existing = await idbReq<PageAnnotationRecord | undefined>(
+      paStore.get([group.contentHash, group.pageNumber]),
+    );
+    const base: PageAnnotationRecord = existing ?? {
+      contentHash: group.contentHash,
+      pageNumber: group.pageNumber,
+      strokes: [],
+      blocks: [],
+      pdfAnchors: [],
+      updatedAt: 0,
+    };
+    const mergedAnchors = [...base.pdfAnchors];
+    for (const anchor of group.anchors) {
+      if (!mergedAnchors.some((a) => a.id === anchor.id)) {
+        mergedAnchors.push(anchor);
+      }
+    }
+    const nextRecord: PageAnnotationRecord = {
+      ...base,
+      pdfAnchors: mergedAnchors,
+      updatedAt: Math.max(Date.now(), (existing?.updatedAt ?? 0) + 1),
+    };
+    paStore.put(nextRecord);
+    updatedPages.push(nextRecord);
+  }
+
+  linkStore.put(link);
+  await done;
+  return updatedPages;
+}
+
+/**
+ * Remove com segurança apenas os assets candidatos que não são referenciados
+ * por nenhuma página persistida no banco e não estão protegidos (ex.: undo/redo).
+ * Percorre pageAnnotations via cursor para evitar carregar todos os traços na RAM.
+ */
+export async function deleteUnreferencedAssets(
+  candidateIds: Iterable<string>,
+  protectedIds: ReadonlySet<string> = new Set(),
+): Promise<string[]> {
+  const candidates = Array.from(new Set(Array.from(candidateIds).filter(Boolean))).filter(
+    (id) => !protectedIds.has(id),
+  );
+  if (candidates.length === 0) return [];
+  const candidateSet = new Set(candidates);
+
+  const db = await openDb();
+  const tx = db.transaction(['pageAnnotations', 'assets'], 'readwrite');
+  const paStore = tx.objectStore('pageAnnotations');
+  const assetStore = tx.objectStore('assets');
+  const done = txDone(tx);
+  done.catch(() => {});
+
+  const referenced = new Set<string>();
+  await new Promise<void>((resolve, reject) => {
+    const req = paStore.openCursor();
+    req.onsuccess = () => {
+      const cursor = req.result;
+      if (!cursor) {
+        resolve();
+        return;
+      }
+      const page = cursor.value as PageAnnotationRecord;
+      for (const blk of page.blocks) {
+        if (blk.assetId && candidateSet.has(blk.assetId)) {
+          referenced.add(blk.assetId);
+        }
+      }
+      if (referenced.size >= candidateSet.size) {
+        resolve();
+        return;
+      }
+      cursor.continue();
+    };
+    req.onerror = () =>
+      reject(req.error ?? new Error('Falha ao verificar referências de assets.'));
+  });
+
+  const deleted: string[] = [];
+  for (const id of candidates) {
+    if (!referenced.has(id) && !protectedIds.has(id)) {
+      assetStore.delete(id);
+      deleted.push(id);
+    }
+  }
+  await done;
+  return deleted;
+}
+
 // ============================================================================
 // Armazenamento do PDF: File System Access API -> OPFS -> IndexedDB Blob
 // ============================================================================
@@ -674,13 +1052,19 @@ async function readPdfFromOpfs(contentHash: string): Promise<ArrayBuffer | null>
   }
 }
 
-async function deletePdfFromOpfs(contentHash: string): Promise<void> {
+async function deletePdfFromOpfs(
+  contentHash: string,
+  onError?: (err: unknown) => void,
+): Promise<void> {
   const dir = await getOpfsDir();
   if (!dir) return;
   try {
     await dir.removeEntry(`${contentHash}.pdf`);
-  } catch {
-    // Arquivo pode não existir no OPFS
+  } catch (err) {
+    const errName = (err as { name?: string } | null)?.name;
+    if (errName !== 'NotFoundError') {
+      onError?.(err);
+    }
   }
 }
 
@@ -709,6 +1093,7 @@ export async function storePdfBinaryOrHandle(params: {
 
   const savedInOpfs = await savePdfToOpfs(contentHash, buffer);
   if (savedInOpfs) {
+    await deletePdfFromIdb(contentHash);
     return 'opfs';
   }
 
@@ -719,6 +1104,7 @@ export async function storePdfBinaryOrHandle(params: {
     blob: new Blob([buffer], { type: 'application/pdf' }),
   });
   await txDone(tx);
+  await deletePdfFromOpfs(contentHash);
   return 'idb';
 }
 
@@ -827,6 +1213,42 @@ export async function loadAllPageAnnotations(): Promise<PageAnnotationRecord[]> 
     tx.objectStore('pageAnnotations').getAll(),
   );
   return all ?? [];
+}
+
+/**
+ * Percorre pageAnnotations e links via cursor readonly para calcular resumos
+ * por livro sem reter todos os registros e vetores de traços em memória.
+ */
+export async function loadAnnotationStatsSummary(): Promise<BookAnnotationStatsSnapshot> {
+  const db = await openDb();
+  const tx = db.transaction(['pageAnnotations', 'links'], 'readonly');
+  const acc = createBookAnnotationSummaryAccumulator();
+
+  const scanStore = <T>(storeName: string, onValue: (val: T) => void) =>
+    new Promise<void>((resolve, reject) => {
+      const req = tx.objectStore(storeName).openCursor();
+      req.onsuccess = () => {
+        const cursor = req.result;
+        if (!cursor) {
+          resolve();
+          return;
+        }
+        onValue(cursor.value as T);
+        cursor.continue();
+      };
+      req.onerror = () => reject(req.error ?? new Error(`Falha ao ler ${storeName}`));
+    });
+
+  await Promise.all([
+    scanStore<PageAnnotationRecord>('pageAnnotations', (ann) => {
+      acc.addPageAnnotation(ann);
+    }),
+    scanStore<LinkRecord>('links', (link) => {
+      acc.addLink(link);
+    }),
+  ]);
+  await txDone(tx);
+  return acc.finalize();
 }
 
 export async function loadAllPageAnnotationsForBook(

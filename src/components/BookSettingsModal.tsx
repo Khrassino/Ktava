@@ -168,6 +168,10 @@ interface BookSettingsModalProps {
   collections: CollectionRecord[];
   onClose: () => void;
   onSaveBook: (updated: BookRecord) => Promise<void>;
+  onPatchBook?: (
+    contentHash: string,
+    updater: (current: BookRecord) => BookRecord,
+  ) => Promise<BookRecord | null>;
   onCreateCollection: (name: string) => Promise<CollectionRecord>;
   onRemoveBook: (contentHash: string) => Promise<void>;
   onExportBook?: (book: BookRecord) => void;
@@ -178,6 +182,7 @@ export const BookSettingsModal: React.FC<BookSettingsModalProps> = ({
   collections,
   onClose,
   onSaveBook,
+  onPatchBook,
   onCreateCollection,
   onRemoveBook,
   onExportBook,
@@ -264,8 +269,7 @@ export const BookSettingsModal: React.FC<BookSettingsModalProps> = ({
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    await onSaveBook({
-      ...book,
+    const metadataPatch = {
       title: title.trim() || book.title,
       author: author.trim() || undefined,
       collectionIds: selectedCollections,
@@ -274,7 +278,18 @@ export const BookSettingsModal: React.FC<BookSettingsModalProps> = ({
       notebookVariant:
         notebookVariant === 'arredondada' ? undefined : notebookVariant,
       pageNumberRules,
-    });
+    };
+    if (onPatchBook) {
+      await onPatchBook(book.contentHash, (curr) => ({
+        ...curr,
+        ...metadataPatch,
+      }));
+    } else {
+      await onSaveBook({
+        ...book,
+        ...metadataPatch,
+      });
+    }
     onClose();
   };
 

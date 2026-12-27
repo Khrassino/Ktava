@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  AlertCircle,
   Check,
   ChevronDown,
   Circle,
@@ -11,6 +12,7 @@ import {
   Highlighter,
   Lasso,
   LayoutTemplate,
+  Loader2,
   Minus,
   MousePointer2,
   PenTool,
@@ -66,6 +68,7 @@ export interface AnnotationToolbarProps {
   canRedo: boolean;
   hasSelection: boolean;
   hasUnsavedChanges: boolean;
+  saveStatus?: 'saved' | 'pending' | 'saving' | 'error';
   lastSavedAt: number | null;
   onSelectTool: (tool: DrawingTool) => void;
   onSelectPreset: (index: 0 | 1 | 2) => void;
@@ -177,6 +180,7 @@ export const AnnotationToolbar: React.FC<AnnotationToolbarProps> = ({
   canRedo,
   hasSelection,
   hasUnsavedChanges,
+  saveStatus: saveStatusProp,
   lastSavedAt,
   onSelectTool,
   onSelectPreset,
@@ -424,9 +428,16 @@ export const AnnotationToolbar: React.FC<AnnotationToolbarProps> = ({
     accentColor,
   );
 
-  const saveTooltip = hasUnsavedChanges
-    ? `Alterações pendentes (${formatAutoSaveIntervalLabel(penSettings.autoSaveInterval)}) — clique para salvar ou configurar`
-    : `Salvo localmente (${formatAutoSaveIntervalLabel(penSettings.autoSaveInterval)}) — clique para configurar`;
+  const effectiveSaveStatus =
+    saveStatusProp ?? (hasUnsavedChanges ? 'pending' : 'saved');
+  const saveTooltip =
+    effectiveSaveStatus === 'error'
+      ? 'Erro ao salvar alterações localmente — clique para tentar novamente ou configurar'
+      : effectiveSaveStatus === 'saving'
+        ? 'Salvando alterações localmente…'
+        : effectiveSaveStatus === 'pending'
+          ? `Alterações pendentes (${formatAutoSaveIntervalLabel(penSettings.autoSaveInterval)}) — clique para salvar ou configurar`
+          : `Salvo localmente (${formatAutoSaveIntervalLabel(penSettings.autoSaveInterval)}) — clique para configurar`;
 
   const handleStepThickness = (delta: number) => {
     if (isEraser) {
@@ -1436,28 +1447,43 @@ export const AnnotationToolbar: React.FC<AnnotationToolbarProps> = ({
           color: 'var(--kt-text-muted)',
         }}
       >
-        <span>
-          {hasUnsavedChanges
-            ? 'Alterações pendentes'
-            : lastSavedAt
-              ? `Salvo às ${new Date(lastSavedAt).toLocaleTimeString('pt-BR', {
-                  hour: '2-digit',
-                  minute: '2-digit',
-                })}`
-              : 'Tudo salvo'}
+        <span
+          style={{
+            color:
+              effectiveSaveStatus === 'error'
+                ? '#ef4444'
+                : 'var(--kt-text-muted)',
+          }}
+        >
+          {effectiveSaveStatus === 'error'
+            ? 'Erro ao salvar'
+            : effectiveSaveStatus === 'saving'
+              ? 'Salvando…'
+              : effectiveSaveStatus === 'pending'
+                ? 'Alterações pendentes'
+                : lastSavedAt
+                  ? `Salvo às ${new Date(lastSavedAt).toLocaleTimeString('pt-BR', {
+                      hour: '2-digit',
+                      minute: '2-digit',
+                    })}`
+                  : 'Tudo salvo'}
         </span>
-        {hasUnsavedChanges && (
+        {(effectiveSaveStatus === 'pending' ||
+          effectiveSaveStatus === 'error') && (
           <button
             type="button"
             onClick={onSaveNow}
             className="kt-btn rounded-md border px-2 py-1 text-[11px] font-medium"
             style={{
-              borderColor: 'var(--kt-accent)',
+              borderColor:
+                effectiveSaveStatus === 'error'
+                  ? 'rgba(239, 68, 68, 0.65)'
+                  : 'var(--kt-accent)',
               backgroundColor: 'var(--kt-surface-elevated)',
               color: 'var(--kt-text)',
             }}
           >
-            Salvar agora
+            {effectiveSaveStatus === 'error' ? 'Tentar salvar' : 'Salvar agora'}
           </button>
         )}
       </div>
@@ -1875,7 +1901,20 @@ export const AnnotationToolbar: React.FC<AnnotationToolbarProps> = ({
           className="kt-option-row flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-xs font-medium"
         >
           <span className="flex items-center gap-2">
-            {hasUnsavedChanges ? (
+            {effectiveSaveStatus === 'error' ? (
+              <AlertCircle
+                size={13}
+                strokeWidth={1.75}
+                style={{ color: '#ef4444' }}
+              />
+            ) : effectiveSaveStatus === 'saving' ? (
+              <Loader2
+                size={13}
+                strokeWidth={1.75}
+                className="animate-spin"
+                style={{ color: 'var(--kt-accent)' }}
+              />
+            ) : effectiveSaveStatus === 'pending' ? (
               <Save
                 size={13}
                 strokeWidth={1.75}
@@ -1889,14 +1928,22 @@ export const AnnotationToolbar: React.FC<AnnotationToolbarProps> = ({
           <span
             className="text-[11px]"
             style={{
-              color: hasUnsavedChanges
-                ? 'var(--kt-accent)'
-                : 'var(--kt-text-muted)',
+              color:
+                effectiveSaveStatus === 'error'
+                  ? '#ef4444'
+                  : effectiveSaveStatus === 'pending' ||
+                      effectiveSaveStatus === 'saving'
+                    ? 'var(--kt-accent)'
+                    : 'var(--kt-text-muted)',
             }}
           >
-            {hasUnsavedChanges
-              ? 'Pendente'
-              : formatAutoSaveIntervalLabel(penSettings.autoSaveInterval)}
+            {effectiveSaveStatus === 'error'
+              ? 'Erro'
+              : effectiveSaveStatus === 'saving'
+                ? 'Salvando…'
+                : effectiveSaveStatus === 'pending'
+                  ? 'Pendente'
+                  : formatAutoSaveIntervalLabel(penSettings.autoSaveInterval)}
           </span>
         </button>
 
@@ -3379,12 +3426,20 @@ export const AnnotationToolbar: React.FC<AnnotationToolbarProps> = ({
                   ? 'var(--kt-accent)'
                   : 'transparent',
               backgroundColor: 'transparent',
-              color: hasUnsavedChanges
-                ? 'var(--kt-accent)'
-                : 'var(--kt-text-muted)',
+              color:
+                effectiveSaveStatus === 'error'
+                  ? '#ef4444'
+                  : effectiveSaveStatus === 'pending' ||
+                      effectiveSaveStatus === 'saving'
+                    ? 'var(--kt-accent)'
+                    : 'var(--kt-text-muted)',
             }}
           >
-            {hasUnsavedChanges ? (
+            {effectiveSaveStatus === 'error' ? (
+              <AlertCircle size={13} strokeWidth={1.75} />
+            ) : effectiveSaveStatus === 'saving' ? (
+              <Loader2 size={13} strokeWidth={1.75} className="animate-spin" />
+            ) : effectiveSaveStatus === 'pending' ? (
               <Save size={13} strokeWidth={1.75} />
             ) : (
               <Check size={13} strokeWidth={1.75} />

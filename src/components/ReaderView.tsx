@@ -28,14 +28,23 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import { getAutoSaveIntervalMs } from '../core/annotations';
+import { WorkspaceLinksSyncQueue } from '../core/annotationSync';
 import {
   clampSplitRatio,
   endpointsEqual,
   hasDuplicateLink,
   type ConnectionSide,
 } from '../core/blocksAndLinks';
+import { recordDiagnostic } from '../core/diagnostics';
 import { formatPrintedPage, parsePageJumpInput } from '../core/pageNumbering';
-import { loadLinksForBook, saveLink, deleteLink } from '../storage/db';
+import { getTabSyncChannel } from '../core/tabSync';
+import {
+  loadLinksForBook,
+  saveLink,
+  saveLinkWithAnchors,
+  deleteLink,
+  type PendingAnchorCommit,
+} from '../storage/db';
 import type {
   AnnotationToolbarLayout,
   AppSettings,
@@ -47,9 +56,11 @@ import type {
   LinkEndpoint,
   LinkPickTargetKind,
   LinkRecord,
+  PageAnnotationRecord,
   PageAppearance,
   PageAppearanceConfig,
   PaneRole,
+  PdfAnchorRecord,
   PenAndMarginSettings,
   PenPreset,
   WorkspaceSessionState,
@@ -97,9 +108,14 @@ interface ReaderViewProps {
   ) => void;
   onUpdateSettings: (next: AppSettings) => void;
   onUpdateBook: (updated: BookRecord) => Promise<void>;
+  onPatchBook?: (
+    contentHash: string,
+    updater: (current: BookRecord) => BookRecord,
+  ) => Promise<BookRecord | null>;
   onOpenSettings: () => void;
   onOpenPenTest: () => void;
   onReimportRequest: () => void;
+  onRegisterFlushHandler?: (handler: (() => Promise<void>) | null) => void;
 }
 
 function makeLocalId(prefix: string): string {
@@ -134,9 +150,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   onUpdateTabReadingState,
   onUpdateSettings,
   onUpdateBook,
+  onPatchBook,
   onOpenSettings,
   onOpenPenTest,
   onReimportRequest,
+  onRegisterFlushHandler,
 }) => {
   const studyTab = useMemo(
     () => session.tabs.find((t) => t.id === session.studyTabId) ?? null,
@@ -208,6 +226,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const [linkTargetHighlight, setLinkTargetHighlight] =
     useState<LinkEndpoint | null>(null);
   const [hasDirtyWorkspaceLinks, setHasDirtyWorkspaceLinks] = useState(false);
+  const [isSavingLinks, setIsSavingLinks] = useState(false);
+  const [linkSaveError, setLinkSaveError] = useState<string | null>(null);
   const [visibleSplitCurveLinkIds, setVisibleSplitCurveLinkIds] = useState<
     Set<string>
   >(() => new Set());
@@ -296,8 +316,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
   const workspaceLinksRef = useRef<LinkRecord[]>([]);
   workspaceLinksRef.current = workspaceLinks;
-  const dirtyUpsertLinksRef = useRef<Map<string, LinkRecord>>(new Map());
-  const dirtyDeleteIdsRef = useRef<Set<string>>(new Set());
+  const linksSyncQueueRef = useRef<WorkspaceLinksSyncQueue>(
+    new WorkspaceLinksSyncQueue(),
+  );
   const linkSaveTimerRef = useRef<number | null>(null);
   const autoSaveIntervalRef = useRef(settings.penAndMargin.autoSaveInterval);
   autoSaveIntervalRef.current = settings.penAndMargin.autoSaveInterval;
@@ -379,24 +400,17 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           Array.from(hashes).map((h) => loadLinksForBook(h)),
         );
         if (cancelled) return;
-        const map = new Map<string, LinkRecord>();
-        for (const list of results) {
-          for (const link of list) {
-            if (!dirtyDeleteIdsRef.current.has(link.id)) {
-              map.set(link.id, link);
-            }
-          }
-        }
-        for (const [id, dirtyLink] of dirtyUpsertLinksRef.current.entries()) {
-          if (!dirtyDeleteIdsRef.current.has(id)) {
-            map.set(id, dirtyLink);
-          }
-        }
-        const merged = Array.from(map.values());
+        const merged = linksSyncQueueRef.current.mergeLoadedLinks(results);
         workspaceLinksRef.current = merged;
         setWorkspaceLinks(merged);
-      } catch {
-        // Mantém estado atual em caso de erro pontual
+      } catch (err) {
+        recordDiagnostic(
+          'storage-error',
+          'Falha ao carregar ligações dos livros abertos.',
+          {
+            stack: err instanceof Error ? err.stack : undefined,
+          },
+        );
       }
     })();
 
@@ -409,34 +423,165 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     linkCreation?.targetBookHash,
   ]);
 
+  // Recarrega ligações dos livros abertos quando outra aba salva ou exclui um link
+  const openLinkBookHashesRef = useRef<string[]>([]);
+  openLinkBookHashesRef.current = useMemo(() => {
+    const hashes = new Set<string>();
+    if (studyBook) hashes.add(studyBook.contentHash);
+    if (referenceBook) hashes.add(referenceBook.contentHash);
+    if (linkCreation?.targetBookHash) hashes.add(linkCreation.targetBookHash);
+    return Array.from(hashes);
+  }, [
+    studyBook?.contentHash,
+    referenceBook?.contentHash,
+    linkCreation?.targetBookHash,
+  ]);
+
+  useEffect(() => {
+    let active = true;
+    const unsubscribe = getTabSyncChannel().subscribe((msg) => {
+      if (msg.type !== 'link-saved' && msg.type !== 'link-deleted') return;
+      const hashes = openLinkBookHashesRef.current;
+      if (hashes.length === 0) return;
+      if (
+        msg.type === 'link-saved' &&
+        !hashes.includes(msg.sourceBookHash) &&
+        !hashes.includes(msg.targetBookHash)
+      ) {
+        return;
+      }
+      if (
+        msg.type === 'link-deleted' &&
+        !workspaceLinksRef.current.some((l) => l.id === msg.linkId)
+      ) {
+        return;
+      }
+      void Promise.all(hashes.map((h) => loadLinksForBook(h)))
+        .then((results) => {
+          if (!active) return;
+          const merged = linksSyncQueueRef.current.mergeLoadedLinks(results);
+          workspaceLinksRef.current = merged;
+          setWorkspaceLinks(merged);
+        })
+        .catch(() => {
+          // Ignora falha transitória de recarga externa
+        });
+    });
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, []);
+
   const flushWorkspaceLinks = useCallback(async () => {
     if (linkSaveTimerRef.current !== null) {
       window.clearTimeout(linkSaveTimerRef.current);
       linkSaveTimerRef.current = null;
     }
-    const upserts = Array.from(dirtyUpsertLinksRef.current.values());
-    const deletes = Array.from(dirtyDeleteIdsRef.current.values());
-    if (upserts.length === 0 && deletes.length === 0) {
+    if (!linksSyncQueueRef.current.hasDirty()) {
+      setLinkSaveError(null);
       setHasDirtyWorkspaceLinks(false);
       return;
     }
-    await Promise.all([
-      ...upserts.map((link) => saveLink(link)),
-      ...deletes.map((id) => deleteLink(id)),
-    ]);
-    for (const l of upserts) {
-      dirtyUpsertLinksRef.current.delete(l.id);
+    const pendingUpsertsById = new Map<string, LinkRecord>();
+    for (const l of linksSyncQueueRef.current.getDirtyUpsertLinks()) {
+      pendingUpsertsById.set(l.id, l);
     }
-    for (const id of deletes) {
-      dirtyDeleteIdsRef.current.delete(id);
-    }
-    if (
-      dirtyUpsertLinksRef.current.size === 0 &&
-      dirtyDeleteIdsRef.current.size === 0
-    ) {
-      setHasDirtyWorkspaceLinks(false);
+    setIsSavingLinks(true);
+    try {
+      const result = await linksSyncQueueRef.current.flush(saveLink, deleteLink);
+      const syncChannel = getTabSyncChannel();
+      for (const id of result.savedIds) {
+        const saved = pendingUpsertsById.get(id);
+        if (saved) {
+          syncChannel.post({
+            type: 'link-saved',
+            linkId: saved.id,
+            sourceBookHash: saved.from.bookHash,
+            targetBookHash: saved.to.bookHash,
+            updatedAt: saved.updatedAt,
+          });
+        }
+      }
+      for (const id of result.deletedIds) {
+        syncChannel.post({ type: 'link-deleted', linkId: id });
+      }
+      if (result.failedIds.length > 0) {
+        const msg = `Falha ao salvar ou excluir ligações (${result.failedIds.length}).`;
+        recordDiagnostic('storage-error', msg, {
+          stack: result.error instanceof Error ? result.error.stack : undefined,
+          context: { failedCount: result.failedIds.length },
+        });
+        setLinkSaveError(msg);
+        setHasDirtyWorkspaceLinks(true);
+        return;
+      }
+      setLinkSaveError(null);
+      const stillDirty = linksSyncQueueRef.current.hasDirty();
+      setHasDirtyWorkspaceLinks(stillDirty);
+      if (stillDirty && linkSaveTimerRef.current === null) {
+        const delayMs = getAutoSaveIntervalMs(autoSaveIntervalRef.current);
+        linkSaveTimerRef.current = window.setTimeout(() => {
+          linkSaveTimerRef.current = null;
+          void flushWorkspaceLinks();
+        }, delayMs);
+      }
+    } finally {
+      setIsSavingLinks(false);
     }
   }, []);
+
+  const flushAllEdits = useCallback(async () => {
+    const sameBook =
+      Boolean(studyBook?.contentHash) &&
+      studyBook?.contentHash === referenceBook?.contentHash;
+    if (sameBook) {
+      await studyPaneRef.current?.flushPendingEdits();
+      await referencePaneRef.current?.flushPendingEdits();
+      await flushWorkspaceLinks();
+      return;
+    }
+    await Promise.all([
+      studyPaneRef.current?.flushPendingEdits(),
+      referencePaneRef.current?.flushPendingEdits(),
+      flushWorkspaceLinks(),
+    ]);
+  }, [
+    studyBook?.contentHash,
+    referenceBook?.contentHash,
+    studyPaneRef,
+    referencePaneRef,
+    flushWorkspaceLinks,
+  ]);
+
+  useEffect(() => {
+    onRegisterFlushHandler?.(flushAllEdits);
+    return () => {
+      onRegisterFlushHandler?.(null);
+    };
+  }, [onRegisterFlushHandler, flushAllEdits]);
+
+  const handlePeerPageAnnotationMutated = useCallback(
+    (sourceSlotId: 'left' | 'right', record: PageAnnotationRecord) => {
+      const peerRef = sourceSlotId === 'left' ? rightPaneRef : leftPaneRef;
+      peerRef.current?.applyExternalPageAnnotation(record);
+    },
+    [],
+  );
+
+  const handleCreateAnchorOnPeerBook = useCallback(
+    (bookHash: string, pageNumber: number, anchor: PdfAnchorRecord): boolean => {
+      if (
+        studyBook?.contentHash === bookHash &&
+        studyPaneRef.current
+      ) {
+        studyPaneRef.current.createPdfAnchor(pageNumber, anchor);
+        return true;
+      }
+      return false;
+    },
+    [studyBook?.contentHash, studyPaneRef],
+  );
 
   const scheduleWorkspaceLinksSave = useCallback(() => {
     const interval = autoSaveIntervalRef.current;
@@ -463,17 +608,13 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     const onVisibility = () => {
       if (
         document.visibilityState === 'hidden' &&
-        (dirtyUpsertLinksRef.current.size > 0 ||
-          dirtyDeleteIdsRef.current.size > 0)
+        linksSyncQueueRef.current.hasDirty()
       ) {
         void flushWorkspaceLinks();
       }
     };
     const onPageHide = () => {
-      if (
-        dirtyUpsertLinksRef.current.size > 0 ||
-        dirtyDeleteIdsRef.current.size > 0
-      ) {
+      if (linksSyncQueueRef.current.hasDirty()) {
         void flushWorkspaceLinks();
       }
     };
@@ -486,7 +627,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         window.clearTimeout(linkSaveTimerRef.current);
         linkSaveTimerRef.current = null;
       }
-      void flushWorkspaceLinks();
+      if (linksSyncQueueRef.current.hasDirty()) {
+        void flushWorkspaceLinks();
+      }
     };
   }, [flushWorkspaceLinks]);
 
@@ -495,12 +638,10 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       if (added.length === 0 && removed.length === 0) return;
       const removedIds = new Set(removed.map((l) => l.id));
       for (const id of removedIds) {
-        dirtyUpsertLinksRef.current.delete(id);
-        dirtyDeleteIdsRef.current.add(id);
+        linksSyncQueueRef.current.stageDelete(id);
       }
       for (const link of added) {
-        dirtyDeleteIdsRef.current.delete(link.id);
-        dirtyUpsertLinksRef.current.set(link.id, link);
+        linksSyncQueueRef.current.stageUpsert(link);
       }
 
       const nextMap = new Map<string, LinkRecord>();
@@ -516,13 +657,25 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       workspaceLinksRef.current = next;
       setWorkspaceLinks(next);
 
-      if (autoSaveIntervalRef.current !== 'instant') {
-        setHasDirtyWorkspaceLinks(true);
-      }
+      setHasDirtyWorkspaceLinks(true);
       scheduleWorkspaceLinksSave();
     },
     [scheduleWorkspaceLinksSave],
   );
+
+  const handleLinksAtomicallyDeleted = useCallback((removed: LinkRecord[]) => {
+    if (removed.length === 0) return;
+    const removedIds = new Set(removed.map((l) => l.id));
+    linksSyncQueueRef.current.clearIds(removedIds);
+    const next = workspaceLinksRef.current.filter((l) => !removedIds.has(l.id));
+    workspaceLinksRef.current = next;
+    setWorkspaceLinks(next);
+    setHasDirtyWorkspaceLinks(linksSyncQueueRef.current.hasDirty());
+    const syncChannel = getTabSyncChannel();
+    for (const id of removedIds) {
+      syncChannel.post({ type: 'link-deleted', linkId: id });
+    }
+  }, []);
 
   const revealItemForBook = useCallback((bookHash: string, itemId: string) => {
     setRevealedItemIdsByBook((prev) => {
@@ -540,15 +693,12 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       const next = workspaceLinksRef.current.map((l) => {
         if (l.id !== linkId) return l;
         const updated = { ...l, ...patch, updatedAt: Date.now() };
-        dirtyDeleteIdsRef.current.delete(linkId);
-        dirtyUpsertLinksRef.current.set(linkId, updated);
+        linksSyncQueueRef.current.stageUpsert(updated);
         return updated;
       });
       workspaceLinksRef.current = next;
       setWorkspaceLinks(next);
-      if (autoSaveIntervalRef.current !== 'instant') {
-        setHasDirtyWorkspaceLinks(true);
-      }
+      setHasDirtyWorkspaceLinks(true);
       scheduleWorkspaceLinksSave();
     },
     [scheduleWorkspaceLinksSave],
@@ -683,7 +833,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
   // Fluxo explícito "Criar ligação": funciona para livros abertos, fechados ou o mesmo livro
   const handleStartCreateLink = useCallback(
-    (sourceEndpoint: LinkEndpoint, sourcePreview: string) => {
+    (
+      sourceEndpoint: LinkEndpoint,
+      sourcePreview: string,
+      pendingAnchor?: PdfAnchorRecord,
+    ) => {
       setSelectedLinkId(null);
       setLinkDuplicateNotice(null);
       setLinkCreation({
@@ -695,6 +849,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         targetTabId: null,
         pickMode: 'excerpt',
         candidateTarget: null,
+        pendingSourceAnchor: pendingAnchor ?? null,
+        pendingTargetAnchor: null,
       });
     },
     [bookTitlesByHash],
@@ -715,6 +871,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               targetTabId,
               candidateTarget: null,
               candidatePreview: undefined,
+              pendingTargetAnchor: null,
             }
           : null,
       );
@@ -723,7 +880,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   );
 
   const handlePickTargetForLink = useCallback(
-    (targetEndpoint: LinkEndpoint, previewText: string) => {
+    (
+      targetEndpoint: LinkEndpoint,
+      previewText: string,
+      pendingAnchor?: PdfAnchorRecord,
+    ) => {
       setLinkDuplicateNotice(null);
       setLinkCreation((prev) => {
         if (!prev) return null;
@@ -737,6 +898,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           ...prev,
           candidateTarget: targetEndpoint,
           candidatePreview: previewText,
+          pendingTargetAnchor: pendingAnchor ?? null,
         };
       });
     },
@@ -745,7 +907,12 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
   const handleConfirmLinkCreation = useCallback(() => {
     if (!linkCreation || !linkCreation.candidateTarget) return;
-    const { sourceEndpoint, candidateTarget } = linkCreation;
+    const {
+      sourceEndpoint,
+      candidateTarget,
+      pendingSourceAnchor,
+      pendingTargetAnchor,
+    } = linkCreation;
     if (endpointsEqual(sourceEndpoint, candidateTarget)) {
       setLinkDuplicateNotice('A origem e o destino não podem ser idênticos.');
       return;
@@ -768,6 +935,97 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       createdAt: now,
       updatedAt: now,
     };
+
+    const pendingAnchors: PendingAnchorCommit[] = [];
+    if (pendingSourceAnchor) {
+      pendingAnchors.push({
+        contentHash: sourceEndpoint.bookHash,
+        pageNumber: sourceEndpoint.pageNumber,
+        anchor: pendingSourceAnchor,
+      });
+    }
+    if (pendingTargetAnchor) {
+      pendingAnchors.push({
+        contentHash: candidateTarget.bookHash,
+        pageNumber: candidateTarget.pageNumber,
+        anchor: pendingTargetAnchor,
+      });
+    }
+
+    if (pendingAnchors.length > 0) {
+      // Faz flush prévio para que saveLinkWithAnchors leia a versão mais recente
+      // das páginas no IndexedDB e não descarte traços ou notas ainda em debounce.
+      void (async () => {
+        try {
+          await flushAllEdits();
+          const pagesByBook = new Map<string, number[]>();
+          for (const item of pendingAnchors) {
+            const list = pagesByBook.get(item.contentHash) ?? [];
+            list.push(item.pageNumber);
+            pagesByBook.set(item.contentHash, list);
+          }
+          for (const [bHash, pages] of pagesByBook.entries()) {
+            const stillDirty =
+              Boolean(studyPaneRef.current?.hasDirtyPages(bHash, pages)) ||
+              Boolean(referencePaneRef.current?.hasDirtyPages(bHash, pages));
+            if (stillDirty) {
+              setLinkDuplicateNotice(
+                'Aguarde ou corrija o salvamento pendente da página antes de confirmar a ligação.',
+              );
+              return;
+            }
+          }
+          const updatedPages = await saveLinkWithAnchors(newLink, pendingAnchors);
+          const syncChannel = getTabSyncChannel();
+          for (const page of updatedPages) {
+            leftPaneRef.current?.applyExternalPageAnnotation(page);
+            rightPaneRef.current?.applyExternalPageAnnotation(page);
+            syncChannel.post({
+              type: 'page-annotation-saved',
+              contentHash: page.contentHash,
+              pageNumber: page.pageNumber,
+              updatedAt: page.updatedAt,
+            });
+          }
+          linksSyncQueueRef.current.clearIds([newLink.id]);
+          const nextLinks = [
+            ...workspaceLinksRef.current.filter((l) => l.id !== newLink.id),
+            newLink,
+          ];
+          workspaceLinksRef.current = nextLinks;
+          setWorkspaceLinks(nextLinks);
+          setHasDirtyWorkspaceLinks(linksSyncQueueRef.current.hasDirty());
+          syncChannel.post({
+            type: 'link-saved',
+            linkId: newLink.id,
+            sourceBookHash: newLink.from.bookHash,
+            targetBookHash: newLink.to.bookHash,
+            updatedAt: newLink.updatedAt,
+          });
+          revealItemForBook(sourceEndpoint.bookHash, sourceEndpoint.itemId);
+          revealItemForBook(candidateTarget.bookHash, candidateTarget.itemId);
+          if (studyBook && sourceEndpoint.bookHash === studyBook.contentHash) {
+            studyPaneRef.current?.pushLinkHistory([newLink], []);
+          }
+          setSelectedLinkId(null);
+          leftPaneRef.current?.clearPaneSelections();
+          rightPaneRef.current?.clearPaneSelections();
+          setLinkCreation(null);
+          setLinkDuplicateNotice(null);
+        } catch (err) {
+          recordDiagnostic(
+            'storage-error',
+            'Falha ao salvar ligação e âncoras associadas.',
+            { stack: err instanceof Error ? err.stack : undefined },
+          );
+          setLinkDuplicateNotice(
+            'Não foi possível salvar a ligação. Tente novamente.',
+          );
+        }
+      })();
+      return;
+    }
+
     applyLinkDelta([newLink], []);
     revealItemForBook(sourceEndpoint.bookHash, sourceEndpoint.itemId);
     revealItemForBook(candidateTarget.bookHash, candidateTarget.itemId);
@@ -779,7 +1037,15 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     rightPaneRef.current?.clearPaneSelections();
     setLinkCreation(null);
     setLinkDuplicateNotice(null);
-  }, [linkCreation, applyLinkDelta, revealItemForBook, studyBook, studyPaneRef]);
+  }, [
+    linkCreation,
+    flushAllEdits,
+    applyLinkDelta,
+    revealItemForBook,
+    studyBook,
+    studyPaneRef,
+    referencePaneRef,
+  ]);
 
   // Atalho bidirecional: abre destino SEMPRE na CONSULTA no ponto exato sem mover o ESTUDO
   const handleJumpToEndpoint = useCallback(
@@ -846,10 +1112,34 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   }, [isSplitActive, referenceBook?.contentHash, referenceTab?.id, referencePaneRef]);
 
   const handleSwapRolesWithFlush = useCallback(async () => {
-    await studyPaneRef.current?.flushPendingEdits();
-    await flushWorkspaceLinks();
+    await flushAllEdits();
     onSwapRoles();
-  }, [studyPaneRef, flushWorkspaceLinks, onSwapRoles]);
+  }, [flushAllEdits, onSwapRoles]);
+
+  const toolbarSaveStatus: 'saved' | 'pending' | 'saving' | 'error' =
+    studyToolbarState?.saveStatus === 'error' ||
+    referenceToolbarState?.saveStatus === 'error' ||
+    Boolean(linkSaveError)
+      ? 'error'
+      : studyToolbarState?.saveStatus === 'saving' ||
+          referenceToolbarState?.saveStatus === 'saving' ||
+          isSavingLinks
+        ? 'saving'
+        : studyToolbarState?.hasUnsavedChanges ||
+            referenceToolbarState?.hasUnsavedChanges ||
+            hasDirtyWorkspaceLinks
+          ? 'pending'
+          : 'saved';
+
+  useEffect(() => {
+    if (toolbarSaveStatus === 'saved') return;
+    const onBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = '';
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [toolbarSaveStatus]);
 
   const handleSendClipToStudy = useCallback(
     async (payload: ClipToStudyPayload) => {
@@ -1033,9 +1323,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             type="button"
             data-testid="back-to-library-btn"
             onClick={() => {
-              void studyPaneRef.current?.flushPendingEdits();
-              void flushWorkspaceLinks();
-              onBackToLibrary();
+              void flushAllEdits().then(() => onBackToLibrary());
             }}
             title="Voltar à biblioteca"
             className="mr-1 flex shrink-0 items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-medium whitespace-nowrap kt-transition"
@@ -1080,8 +1368,10 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                     } else if (isRefTab) {
                       setNavRole('reference');
                     } else {
-                      onSelectTab(tab.id);
-                      setNavRole('study');
+                      void flushAllEdits().then(() => {
+                        onSelectTab(tab.id);
+                        setNavRole('study');
+                      });
                     }
                   }}
                   title={
@@ -1122,7 +1412,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                   type="button"
                   onClick={(e) => {
                     e.stopPropagation();
-                    onCloseTab(tab.id);
+                    void flushAllEdits().then(() => onCloseTab(tab.id));
                   }}
                   aria-label={`Fechar aba ${book.title}`}
                   title="Fechar aba"
@@ -1159,7 +1449,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               <button
                 type="button"
                 data-testid="close-split-btn"
-                onClick={onCloseReferencePane}
+                onClick={() => {
+                  void flushAllEdits().then(() => onCloseReferencePane());
+                }}
                 aria-label="Fechar Consulta"
                 title="Fechar painel de Consulta (mantém a aba aberta)"
                 className="flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-medium whitespace-nowrap"
@@ -1909,7 +2201,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             canUndo={studyToolbarState.canUndo}
             canRedo={studyToolbarState.canRedo}
             hasSelection={studyToolbarState.hasSelection}
-            hasUnsavedChanges={studyToolbarState.hasUnsavedChanges}
+            hasUnsavedChanges={toolbarSaveStatus !== 'saved'}
+            saveStatus={toolbarSaveStatus}
             lastSavedAt={studyToolbarState.lastSavedAt}
             onSelectTool={setActiveTool}
             onSelectPreset={(idx) => updatePenSettings({ activePresetIndex: idx })}
@@ -1918,7 +2211,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             onUpdateBookMargins={(patch) =>
               studyPaneRef.current?.updateBookMargins(patch)
             }
-            onSaveNow={() => void studyPaneRef.current?.saveNow()}
+            onSaveNow={() => void flushAllEdits()}
             onUndo={() => studyPaneRef.current?.undo()}
             onRedo={() => studyPaneRef.current?.redo()}
             onDeleteSelection={() => studyPaneRef.current?.deleteSelection()}
@@ -2126,6 +2419,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               onUpdateLink={handleUpdateLink}
               onDeleteLink={handleDeleteLink}
               onApplyLinkDelta={applyLinkDelta}
+              onLinksAtomicallyDeleted={handleLinksAtomicallyDeleted}
               onStartLinkDrag={handleStartLinkDrag}
               onCancelLinkDrag={() => {
                 setPendingLinkDrag(null);
@@ -2141,32 +2435,41 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 setLinkDuplicateNotice(null);
               }}
               onSendClipToStudy={handleSendClipToStudy}
+              onCreateAnchorOnPeerBook={handleCreateAnchorOnPeerBook}
               onFlushWorkspaceLinks={flushWorkspaceLinks}
               onScheduleWorkspaceLinksSave={scheduleWorkspaceLinksSave}
               hasDirtyWorkspaceLinks={hasDirtyWorkspaceLinks}
               onReimportRequest={onReimportRequest}
               onSwitchPaneBook={(nextBook) => {
-                if (leftRole === 'reference') {
-                  onOpenInReference(nextBook.contentHash, {
-                    pushHistory: true,
-                  });
-                } else {
-                  const existingTab = session.tabs.find(
-                    (t) =>
-                      t.bookHash === nextBook.contentHash &&
-                      t.id !== session.referenceTabId,
-                  );
-                  if (existingTab) {
-                    onSelectTab(existingTab.id);
+                void flushAllEdits().then(() => {
+                  if (leftRole === 'reference') {
+                    onOpenInReference(nextBook.contentHash, {
+                      pushHistory: true,
+                    });
                   } else {
-                    onReimportRequest();
+                    const existingTab = session.tabs.find(
+                      (t) =>
+                        t.bookHash === nextBook.contentHash &&
+                        t.id !== session.referenceTabId,
+                    );
+                    if (existingTab) {
+                      onSelectTab(existingTab.id);
+                    } else {
+                      onReimportRequest();
+                    }
                   }
-                }
+                });
               }}
               onToggleReferenceAnnotations={onToggleReferenceAnnotations}
               onReturnPreviousReference={onPopReferenceHistory}
-              onCloseReferencePane={onCloseReferencePane}
+              onCloseReferencePane={() => {
+                void flushAllEdits().then(() => onCloseReferencePane());
+              }}
+              onPageAnnotationMutated={(record) =>
+                handlePeerPageAnnotationMutated('left', record)
+              }
               onUpdateBook={onUpdateBook}
+              onPatchBook={onPatchBook}
             />
           </div>
         )}
@@ -2262,6 +2565,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 onUpdateLink={handleUpdateLink}
                 onDeleteLink={handleDeleteLink}
                 onApplyLinkDelta={applyLinkDelta}
+                onLinksAtomicallyDeleted={handleLinksAtomicallyDeleted}
                 onStartLinkDrag={handleStartLinkDrag}
                 onCancelLinkDrag={() => {
                   setPendingLinkDrag(null);
@@ -2277,32 +2581,41 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                   setLinkDuplicateNotice(null);
                 }}
                 onSendClipToStudy={handleSendClipToStudy}
+                onCreateAnchorOnPeerBook={handleCreateAnchorOnPeerBook}
                 onFlushWorkspaceLinks={flushWorkspaceLinks}
                 onScheduleWorkspaceLinksSave={scheduleWorkspaceLinksSave}
                 hasDirtyWorkspaceLinks={hasDirtyWorkspaceLinks}
                 onReimportRequest={onReimportRequest}
                 onSwitchPaneBook={(nextBook) => {
-                  if (rightRole === 'reference') {
-                    onOpenInReference(nextBook.contentHash, {
-                      pushHistory: true,
-                    });
-                  } else {
-                    const existingTab = session.tabs.find(
-                      (t) =>
-                        t.bookHash === nextBook.contentHash &&
-                        t.id !== session.referenceTabId,
-                    );
-                    if (existingTab) {
-                      onSelectTab(existingTab.id);
+                  void flushAllEdits().then(() => {
+                    if (rightRole === 'reference') {
+                      onOpenInReference(nextBook.contentHash, {
+                        pushHistory: true,
+                      });
                     } else {
-                      onReimportRequest();
+                      const existingTab = session.tabs.find(
+                        (t) =>
+                          t.bookHash === nextBook.contentHash &&
+                          t.id !== session.referenceTabId,
+                      );
+                      if (existingTab) {
+                        onSelectTab(existingTab.id);
+                      } else {
+                        onReimportRequest();
+                      }
                     }
-                  }
+                  });
                 }}
                 onToggleReferenceAnnotations={onToggleReferenceAnnotations}
                 onReturnPreviousReference={onPopReferenceHistory}
-                onCloseReferencePane={onCloseReferencePane}
+                onCloseReferencePane={() => {
+                  void flushAllEdits().then(() => onCloseReferencePane());
+                }}
+                onPageAnnotationMutated={(record) =>
+                  handlePeerPageAnnotationMutated('right', record)
+                }
                 onUpdateBook={onUpdateBook}
+                onPatchBook={onPatchBook}
               />
             </div>
 
@@ -2347,7 +2660,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               canUndo={studyToolbarState.canUndo}
               canRedo={studyToolbarState.canRedo}
               hasSelection={studyToolbarState.hasSelection}
-              hasUnsavedChanges={studyToolbarState.hasUnsavedChanges}
+              hasUnsavedChanges={toolbarSaveStatus !== 'saved'}
+              saveStatus={toolbarSaveStatus}
               lastSavedAt={studyToolbarState.lastSavedAt}
               onSelectTool={setActiveTool}
               onSelectPreset={(idx) => updatePenSettings({ activePresetIndex: idx })}
@@ -2356,7 +2670,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               onUpdateBookMargins={(patch) =>
                 studyPaneRef.current?.updateBookMargins(patch)
               }
-              onSaveNow={() => void studyPaneRef.current?.saveNow()}
+              onSaveNow={() => void flushAllEdits()}
               onUndo={() => studyPaneRef.current?.undo()}
               onRedo={() => studyPaneRef.current?.redo()}
               onDeleteSelection={() => studyPaneRef.current?.deleteSelection()}
@@ -2496,6 +2810,13 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           currentPdfPage={navToolbarState.currentPage}
           rules={navBook.pageNumberRules ?? []}
           onSaveRules={(nextRules) => {
+            if (onPatchBook) {
+              void onPatchBook(navBook.contentHash, (curr) => ({
+                ...curr,
+                pageNumberRules: nextRules,
+              }));
+              return;
+            }
             void onUpdateBook({ ...navBook, pageNumberRules: nextRules });
           }}
           onClose={() => setShowPageRulesModal(false)}
@@ -2514,10 +2835,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           appearance={effectiveAppearance}
           effectiveTheme={effectiveTheme}
           settings={settings}
-          onBeforeExport={async () => {
-            await studyPaneRef.current?.flushPendingEdits();
-            await flushWorkspaceLinks();
-          }}
+          onBeforeExport={flushAllEdits}
           onClose={() => setShowExportModal(false)}
         />
       )}
