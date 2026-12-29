@@ -717,7 +717,7 @@ export const LibraryHome: React.FC<LibraryHomeProps> = ({
   };
 
   const renderAddFileTile = (_compact = false) => (
-    <div ref={addMenuRef} className="relative py-2.5 pr-2.5 sm:py-3 sm:pr-3">
+    <div ref={addMenuRef} className="relative pb-2.5 pr-2.5 sm:pb-3 sm:pr-3">
       <button
         type="button"
         data-testid="add-file-tile"
