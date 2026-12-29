@@ -62,10 +62,10 @@ export const InteractiveDotGrid: React.FC<InteractiveDotGridProps> = ({
     if (!ctx) return;
 
     const spacing = 26;
-    const baseRadius = 1.25;
-    const maxRadiusBoost = animationIntensity === 'reduzida' ? 1.2 : 2.3;
-    const interactRadius = animationIntensity === 'reduzida' ? 120 : 168;
-    const maxDisplacement = animationIntensity === 'reduzida' ? 4 : 10.5;
+    const baseRadius = 1.15;
+    const maxRadiusBoost = animationIntensity === 'reduzida' ? 0.32 : 0.72;
+    const interactRadius = animationIntensity === 'reduzida' ? 88 : 118;
+    const maxDisplacement = animationIntensity === 'reduzida' ? 1.5 : 3.2;
     const motionDisabled = animationIntensity === 'desativada';
 
     let width = 0;
@@ -138,7 +138,7 @@ export const InteractiveDotGrid: React.FC<InteractiveDotGridProps> = ({
     const drawStaticOrFrame = (lerpFactor: number): boolean => {
       ctx.clearRect(0, 0, width, height);
 
-      const baseAlpha = isDarkTheme ? 0.25 : 0.26;
+      const baseAlpha = isDarkTheme ? 0.2 : 0.21;
       const interactRadiusSq = interactRadius * interactRadius;
       let needsAnotherFrame = false;
 
@@ -156,8 +156,9 @@ export const InteractiveDotGrid: React.FC<InteractiveDotGridProps> = ({
           if (distSq < interactRadiusSq && distSq > 0.001) {
             const dist = Math.sqrt(distSq);
             const norm = 1 - dist / interactRadius;
-            // Curva suave para resposta orgânica sem salto brusco na borda do raio
-            const eased = norm * norm * (3 - 2 * norm);
+            // Curva suave e contida para interação discreta e minimalista
+            const smooth = norm * norm * (3 - 2 * norm);
+            const eased = Math.pow(smooth, 1.35);
             targetInfluence = eased;
             const push = eased * maxDisplacement;
             targetX = dot.homeX + (dx / dist) * push;
@@ -193,10 +194,11 @@ export const InteractiveDotGrid: React.FC<InteractiveDotGridProps> = ({
         }
 
         const t = dot.influence;
-        const r = Math.round(baseColor.r + (accentColor.r - baseColor.r) * t);
-        const g = Math.round(baseColor.g + (accentColor.g - baseColor.g) * t);
-        const b = Math.round(baseColor.b + (accentColor.b - baseColor.b) * t);
-        const alpha = baseAlpha + t * (isDarkTheme ? 0.65 : 0.58);
+        const colorMix = t * 0.42;
+        const r = Math.round(baseColor.r + (accentColor.r - baseColor.r) * colorMix);
+        const g = Math.round(baseColor.g + (accentColor.g - baseColor.g) * colorMix);
+        const b = Math.round(baseColor.b + (accentColor.b - baseColor.b) * colorMix);
+        const alpha = baseAlpha + t * (isDarkTheme ? 0.28 : 0.24);
 
         ctx.beginPath();
         ctx.arc(dot.x, dot.y, dot.radius, 0, Math.PI * 2);
@@ -211,7 +213,7 @@ export const InteractiveDotGrid: React.FC<InteractiveDotGridProps> = ({
       if (rafId !== null) return;
       const tick = () => {
         rafId = null;
-        const lerp = animationIntensity === 'reduzida' ? 0.24 : 0.18;
+        const lerp = animationIntensity === 'reduzida' ? 0.16 : 0.14;
         const keepGoing = drawStaticOrFrame(lerp);
         if (keepGoing && !motionDisabled) {
           rafId = window.requestAnimationFrame(tick);

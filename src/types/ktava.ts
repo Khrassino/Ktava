@@ -8,6 +8,8 @@ export type UiDensity = 'compacta' | 'confortavel';
 
 export type AnimationIntensity = 'normal' | 'reduzida' | 'desativada';
 
+export type CornerStyle = 'arredondado' | 'leve' | 'reto';
+
 export type SectionLayout = 'grade' | 'lista' | 'carrossel';
 
 export type SectionSortBy = 'recent' | 'title' | 'frequent' | 'added' | 'progress';
@@ -164,9 +166,12 @@ export interface AppSettings {
   coverSize: CoverSize;
   density: UiDensity;
   animationIntensity: AnimationIntensity;
+  cornerStyle?: CornerStyle;
+  sidebarAutoCollapse?: boolean;
   pageAppearance: PageAppearanceConfig;
   toolbarItems: ReaderToolbarItemId[];
   annotationToolbarLayout?: AnnotationToolbarLayout;
+  showHomeSections?: boolean;
   homeSections: HomeSectionConfig[];
   homeCardVisibility: HomeCardVisibility;
   penAndMargin: PenAndMarginSettings;

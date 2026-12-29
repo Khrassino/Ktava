@@ -382,6 +382,7 @@ export const BookCard: React.FC<BookCardProps> = ({
 
         <button
           type="button"
+          data-cover-radius="true"
           onClick={handleOpenClick}
           aria-label={`Abrir ${book.title}`}
           className={`kt-transition block w-full text-left focus-visible:outline-2 focus-visible:outline-[var(--kt-accent)] focus-visible:outline-offset-4 ${isDragging ? 'pointer-events-none opacity-0' : 'cursor-pointer group-hover:-translate-y-1'}`}
@@ -399,7 +400,7 @@ export const BookCard: React.FC<BookCardProps> = ({
 
         {/* Indicadores discretos de fixado/favorito no canto superior esquerdo */}
         {!isDragging && (book.isPinned || book.isFavorite) && (
-          <div className="pointer-events-none absolute top-4.5 left-5.5 z-20 flex items-center gap-1 kt-transition group-hover:opacity-0">
+          <div className="pointer-events-none absolute top-4 left-4 z-20 flex items-center gap-1 kt-transition group-hover:opacity-0">
             {book.isPinned && (
               <span
                 className="flex h-6 w-6 items-center justify-center rounded-md border shadow-sm backdrop-blur-sm"
@@ -431,7 +432,7 @@ export const BookCard: React.FC<BookCardProps> = ({
         {!isDragging && (
           <div
             data-no-drag="true"
-            className="absolute top-4.5 right-4.5 z-20 flex items-center gap-1 opacity-0 kt-transition group-hover:opacity-100 focus-within:opacity-100"
+            className="absolute top-4 right-4 z-20 flex items-center gap-1 opacity-0 kt-transition group-hover:opacity-100 focus-within:opacity-100"
           >
           <button
             type="button"

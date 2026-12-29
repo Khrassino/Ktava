@@ -232,6 +232,7 @@ interface ReaderPaneProps {
   tabId: string;
   initialReadingState: BookReadingState;
   isSplitMode: boolean;
+  hidePaneChrome?: boolean;
   isFocused: boolean;
   book: BookRecord;
   libraryBooks: BookRecord[];
@@ -294,6 +295,8 @@ interface ReaderPaneProps {
   onScheduleWorkspaceLinksSave: () => void;
   hasDirtyWorkspaceLinks: boolean;
   onReimportRequest: () => void;
+  pdfReloadEpoch?: number;
+  onManageBook?: (book: BookRecord) => void;
   onSwitchPaneBook?: (book: BookRecord) => void;
   onToggleReferenceAnnotations?: () => void;
   onReturnPreviousReference?: () => void;
@@ -340,6 +343,7 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
       tabId,
       initialReadingState,
       isSplitMode,
+      hidePaneChrome = false,
       isFocused,
       book,
       libraryBooks,
@@ -383,6 +387,8 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
       onScheduleWorkspaceLinksSave,
       hasDirtyWorkspaceLinks,
       onReimportRequest,
+      pdfReloadEpoch = 0,
+      onManageBook,
       onSwitchPaneBook,
       onToggleReferenceAnnotations,
       onReturnPreviousReference,
@@ -728,7 +734,7 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
           void destroyPdfDocument(docToClose);
         }
       };
-    }, [book.contentHash]);
+    }, [book.contentHash, pdfReloadEpoch]);
 
     const handleRequestFilePermission = async () => {
       if (!pendingHandle) return;
@@ -3548,10 +3554,10 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
         }}
       >
         {/* Faixa compacta de identificação ESTUDO vs CONSULTA */}
-        {isSplitMode && (
+        {isSplitMode && !hidePaneChrome && (
           <div
             data-testid={`pane-header-${paneRole}`}
-            className="relative z-30 flex min-h-[34px] shrink-0 flex-wrap items-center justify-between gap-2 border-b px-2.5 py-1 text-xs"
+            className="kt-bar-in relative z-30 flex min-h-[34px] shrink-0 flex-wrap items-center justify-between gap-2 border-b px-2.5 py-1 text-xs"
             style={{
               backgroundColor: 'var(--kt-surface)',
               borderColor: 'var(--kt-border)',
@@ -3832,10 +3838,10 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
         )}
 
         {/* Barra de busca e resultados (disponível em ESTUDO e CONSULTA) */}
-        {showSearchBar && (
+        {showSearchBar && !hidePaneChrome && (
           <div
             data-testid={`${paneRole}-search-bar`}
-            className="shrink-0 border-b text-xs"
+            className="kt-bar-in shrink-0 border-b text-xs"
             style={{
               backgroundColor: 'var(--kt-surface-elevated)',
               borderColor: 'var(--kt-border)',
@@ -4319,7 +4325,7 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
         {/* Corpo do painel: Sumário recolhível + Área de rolagem do PDF */}
         <div className="relative flex min-h-0 flex-1 overflow-hidden">
           <BookOutlineDrawer
-            isOpen={showOutlineDrawer}
+            isOpen={showOutlineDrawer && !hidePaneChrome}
             pdfOutline={pdfOutline}
             isLoadingOutline={isLoadingOutline}
             outlineRenames={book.outlineRenames}
@@ -4361,17 +4367,32 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
                 Este livro está vinculado diretamente ao arquivo no computador.
                 Autorize a leitura para reabri-lo neste painel.
               </p>
-              <button
-                type="button"
-                onClick={handleRequestFilePermission}
-                className="rounded-lg px-4 py-2 text-xs font-semibold"
-                style={{
-                  backgroundColor: 'var(--kt-accent)',
-                  color: 'var(--kt-accent-contrast)',
-                }}
-              >
-                Autorizar leitura do arquivo
-              </button>
+              <div className="flex flex-wrap items-center justify-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleRequestFilePermission}
+                  className="rounded-lg px-4 py-2 text-xs font-semibold"
+                  style={{
+                    backgroundColor: 'var(--kt-accent)',
+                    color: 'var(--kt-accent-contrast)',
+                  }}
+                >
+                  Autorizar leitura do arquivo
+                </button>
+                {onManageBook && (
+                  <button
+                    type="button"
+                    onClick={() => onManageBook(book)}
+                    className="rounded-lg border px-4 py-2 text-xs font-medium"
+                    style={{
+                      borderColor: 'var(--kt-border)',
+                      backgroundColor: 'var(--kt-surface)',
+                    }}
+                  >
+                    Reconectar ou salvar cópia local
+                  </button>
+                )}
+              </div>
             </div>
           )}
 
@@ -4384,17 +4405,32 @@ export const ReaderPane = forwardRef<ReaderPaneHandle, ReaderPaneProps>(
               <p className="max-w-md text-sm leading-relaxed text-red-400">
                 {loadError ?? 'Erro ao carregar este PDF.'}
               </p>
-              <button
-                type="button"
-                onClick={onReimportRequest}
-                className="rounded-lg border px-4 py-2 text-xs font-medium"
-                style={{
-                  borderColor: 'var(--kt-border)',
-                  backgroundColor: 'var(--kt-surface)',
-                }}
-              >
-                Reimportar arquivo PDF
-              </button>
+              <div className="flex flex-wrap items-center justify-center gap-2">
+                {onManageBook && (
+                  <button
+                    type="button"
+                    onClick={() => onManageBook(book)}
+                    className="rounded-lg px-4 py-2 text-xs font-semibold"
+                    style={{
+                      backgroundColor: 'var(--kt-accent)',
+                      color: 'var(--kt-accent-contrast)',
+                    }}
+                  >
+                    Reconectar arquivo PDF
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={onReimportRequest}
+                  className="rounded-lg border px-4 py-2 text-xs font-medium"
+                  style={{
+                    borderColor: 'var(--kt-border)',
+                    backgroundColor: 'var(--kt-surface)',
+                  }}
+                >
+                  Reimportar arquivo PDF
+                </button>
+              </div>
             </div>
           )}
 

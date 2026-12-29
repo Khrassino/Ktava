@@ -295,7 +295,7 @@ export const BookOutlineDrawer: React.FC<BookOutlineDrawerProps> = ({
     <aside
       data-testid="outline-drawer"
       aria-label="Sumário e marcadores do livro"
-      className="z-25 flex h-full w-64 shrink-0 flex-col border-r sm:w-72"
+      className="kt-drawer-in z-25 flex h-full w-64 shrink-0 flex-col border-r sm:w-72"
       style={{
         backgroundColor: 'var(--kt-surface)',
         borderColor: 'var(--kt-border)',

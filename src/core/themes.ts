@@ -177,13 +177,204 @@ export function getCoverDimensions(size: CoverSize): {
 } {
   switch (size) {
     case 'pequena':
-      return { minColPx: 138, listThumbPx: 44 };
+      return { minColPx: 148, listThumbPx: 44 };
     case 'grande':
-      return { minColPx: 210, listThumbPx: 68 };
+      return { minColPx: 224, listThumbPx: 68 };
     case 'media':
     default:
-      return { minColPx: 170, listThumbPx: 56 };
+      return { minColPx: 180, listThumbPx: 56 };
   }
+}
+
+const VALID_TOOLBAR_ITEM_IDS = new Set<ReaderToolbarItemId>(
+  ALL_TOOLBAR_ITEMS.map((item) => item.id),
+);
+
+/**
+ * Normaliza a lista de itens da barra do leitor.
+ * - Preserva a escolha explícita do usuário (inclusive desativar "annotate").
+ * - Migra listas legadas (que contenham IDs removidos como "search") garantindo "annotate".
+ */
+export function normalizeToolbarItems(
+  rawItems: unknown,
+  fallback: ReaderToolbarItemId[] = ALL_TOOLBAR_ITEMS.map((item) => item.id),
+): ReaderToolbarItemId[] {
+  if (!Array.isArray(rawItems)) {
+    return [...fallback];
+  }
+  const hasLegacyId = rawItems.some(
+    (item) => typeof item === 'string' && !VALID_TOOLBAR_ITEM_IDS.has(item as ReaderToolbarItemId),
+  );
+  const deduped: ReaderToolbarItemId[] = [];
+  for (const item of rawItems) {
+    if (
+      typeof item === 'string' &&
+      VALID_TOOLBAR_ITEM_IDS.has(item as ReaderToolbarItemId) &&
+      !deduped.includes(item as ReaderToolbarItemId)
+    ) {
+      deduped.push(item as ReaderToolbarItemId);
+    }
+  }
+  if (rawItems.length === 0) {
+    return [];
+  }
+  if (hasLegacyId && !deduped.includes('annotate')) {
+    const withoutFullscreen = deduped.filter((i) => i !== 'fullscreen');
+    return [
+      ...withoutFullscreen,
+      'annotate',
+      ...(deduped.includes('fullscreen') ? (['fullscreen'] as const) : []),
+    ];
+  }
+  return deduped;
+}
+
+export function clampFiniteNumber(
+  value: unknown,
+  min: number,
+  max: number,
+  fallback: number,
+): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    return fallback;
+  }
+  return Math.max(min, Math.min(max, value));
+}
+
+const VALID_APP_THEMES = new Set<AppTheme>(['escuro', 'noite', 'claro', 'creme']);
+const VALID_COVER_SIZES = new Set<CoverSize>(['pequena', 'media', 'grande']);
+const VALID_DENSITIES = new Set<UiDensity>(['compacta', 'confortavel']);
+const VALID_ANIMATIONS = new Set<AnimationIntensity>(['normal', 'reduzida', 'desativada']);
+const VALID_CORNERS = new Set<NonNullable<AppSettings['cornerStyle']>>([
+  'arredondado',
+  'leve',
+  'reto',
+]);
+const VALID_TOOLBAR_LAYOUTS = new Set<AnnotationToolbarLayout>(
+  ANNOTATION_TOOLBAR_LAYOUTS.map((l) => l.id),
+);
+const VALID_PAGE_MODES = new Set<PageAppearance>(['original', 'creme', 'escura', 'noite']);
+const VALID_MARGIN_PATTERNS = new Set<MarginPattern>([
+  'liso',
+  'pautado',
+  'pontilhado',
+  'quadriculado',
+]);
+
+export function sanitizeEnum<T extends string>(
+  value: unknown,
+  valid: ReadonlySet<T>,
+  fallback: T,
+): T {
+  return typeof value === 'string' && valid.has(value as T) ? (value as T) : fallback;
+}
+
+export function sanitizeAppSettingsCore(
+  candidate: AppSettings,
+  defaults: AppSettings,
+): AppSettings {
+  return {
+    ...candidate,
+    theme: sanitizeEnum(candidate.theme, VALID_APP_THEMES, defaults.theme),
+    systemLightTheme:
+      candidate.systemLightTheme === 'claro' || candidate.systemLightTheme === 'creme'
+        ? candidate.systemLightTheme
+        : defaults.systemLightTheme,
+    systemDarkTheme:
+      candidate.systemDarkTheme === 'escuro' || candidate.systemDarkTheme === 'noite'
+        ? candidate.systemDarkTheme
+        : defaults.systemDarkTheme,
+    coverSize: sanitizeEnum(candidate.coverSize, VALID_COVER_SIZES, defaults.coverSize),
+    density: sanitizeEnum(candidate.density, VALID_DENSITIES, defaults.density),
+    animationIntensity: sanitizeEnum(
+      candidate.animationIntensity,
+      VALID_ANIMATIONS,
+      defaults.animationIntensity,
+    ),
+    cornerStyle: sanitizeEnum(
+      candidate.cornerStyle,
+      VALID_CORNERS,
+      defaults.cornerStyle ?? 'arredondado',
+    ),
+    annotationToolbarLayout: sanitizeEnum(
+      candidate.annotationToolbarLayout,
+      VALID_TOOLBAR_LAYOUTS,
+      defaults.annotationToolbarLayout ?? 'classica',
+    ),
+    pageAppearance: {
+      ...candidate.pageAppearance,
+      mode: sanitizeEnum(
+        candidate.pageAppearance.mode,
+        VALID_PAGE_MODES,
+        defaults.pageAppearance.mode,
+      ),
+      brightness: clampFiniteNumber(
+        candidate.pageAppearance.brightness,
+        50,
+        150,
+        defaults.pageAppearance.brightness,
+      ),
+      contrast: clampFiniteNumber(
+        candidate.pageAppearance.contrast,
+        50,
+        150,
+        defaults.pageAppearance.contrast,
+      ),
+    },
+    penAndMargin: {
+      ...candidate.penAndMargin,
+      defaultMarginPattern: sanitizeEnum(
+        candidate.penAndMargin.defaultMarginPattern,
+        VALID_MARGIN_PATTERNS,
+        defaults.penAndMargin.defaultMarginPattern,
+      ),
+      defaultLeftMarginRatio: clampFiniteNumber(
+        candidate.penAndMargin.defaultLeftMarginRatio,
+        0.2,
+        1.6,
+        defaults.penAndMargin.defaultLeftMarginRatio,
+      ),
+      defaultRightMarginRatio: clampFiniteNumber(
+        candidate.penAndMargin.defaultRightMarginRatio,
+        0.2,
+        1.6,
+        defaults.penAndMargin.defaultRightMarginRatio,
+      ),
+      highlighterWidth: clampFiniteNumber(
+        candidate.penAndMargin.highlighterWidth,
+        6,
+        36,
+        defaults.penAndMargin.highlighterWidth,
+      ),
+      eraserRadius: clampFiniteNumber(
+        candidate.penAndMargin.eraserRadius,
+        4,
+        44,
+        defaults.penAndMargin.eraserRadius,
+      ),
+      smoothing: clampFiniteNumber(
+        candidate.penAndMargin.smoothing,
+        0,
+        1,
+        defaults.penAndMargin.smoothing,
+      ),
+      cursor: {
+        ...candidate.penAndMargin.cursor,
+        size: clampFiniteNumber(
+          candidate.penAndMargin.cursor.size,
+          8,
+          44,
+          defaults.penAndMargin.cursor.size,
+        ),
+        thickness: clampFiniteNumber(
+          candidate.penAndMargin.cursor.thickness,
+          1,
+          4,
+          defaults.penAndMargin.cursor.thickness,
+        ),
+      },
+    },
+  };
 }
 
 export function getAnimationDurationMs(intensity: AnimationIntensity): number {
@@ -380,6 +571,7 @@ export function applyThemeTokensToRoot(
   root.setAttribute('data-theme', resolved);
   root.setAttribute('data-density', settings.density);
   root.setAttribute('data-animations', settings.animationIntensity);
+  root.setAttribute('data-corners', settings.cornerStyle ?? 'arredondado');
   root.classList.toggle('dark', def.isDark);
 
   root.style.setProperty('--kt-bg', def.bg);

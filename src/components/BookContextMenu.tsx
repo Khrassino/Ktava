@@ -8,6 +8,7 @@ import {
   MoreHorizontal,
   Pin,
   Star,
+  Trash2,
   ZoomIn,
 } from 'lucide-react';
 import {
@@ -27,6 +28,7 @@ interface BookContextMenuProps {
   onToggleFavorite: (book: BookRecord) => void;
   onTogglePin: (book: BookRecord) => void;
   onManageBook: (book: BookRecord) => void;
+  onRemoveBook?: (book: BookRecord) => void;
   onToggleCollection?: (book: BookRecord, collectionId: string) => void;
 }
 
@@ -41,6 +43,7 @@ export const BookContextMenu: React.FC<BookContextMenuProps> = ({
   onToggleFavorite,
   onTogglePin,
   onManageBook,
+  onRemoveBook,
   onToggleCollection,
 }) => {
   const menuRef = useRef<HTMLDivElement | null>(null);
@@ -70,7 +73,10 @@ export const BookContextMenu: React.FC<BookContextMenuProps> = ({
 
   const showOrganizers = collections.length > 0 && Boolean(onToggleCollection);
   const menuW = 224;
-  const menuH = 220 + (showOrganizers ? Math.min(collections.length, 4) * 32 + 32 : 0);
+  const menuH =
+    220 +
+    (onRemoveBook ? 44 : 0) +
+    (showOrganizers ? Math.min(collections.length, 4) * 32 + 32 : 0);
   const clampedX = Math.max(12, Math.min(x, window.innerWidth - menuW - 12));
   const clampedY = Math.max(12, Math.min(y, window.innerHeight - menuH - 12));
 
@@ -237,6 +243,28 @@ export const BookContextMenu: React.FC<BookContextMenuProps> = ({
               );
             })}
           </div>
+        </>
+      )}
+
+      {onRemoveBook && (
+        <>
+          <div
+            className="my-1 h-px"
+            style={{ backgroundColor: 'var(--kt-border)' }}
+          />
+          <button
+            type="button"
+            role="menuitem"
+            data-testid="context-menu-remove"
+            onClick={() => {
+              onClose();
+              onRemoveBook(book);
+            }}
+            className="kt-sidebar-item flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-red-400 hover:bg-red-500/10"
+          >
+            <Trash2 size={14} strokeWidth={1.75} />
+            <span>Remover da biblioteca</span>
+          </button>
         </>
       )}
     </div>

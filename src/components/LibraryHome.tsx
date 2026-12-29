@@ -2,19 +2,14 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   Archive,
-  ArrowDown,
   ArrowRightLeft,
-  ArrowUp,
   BookOpen,
   Check,
   Clock,
   Download,
-  Eye,
-  EyeOff,
   FileText,
   Folder,
   FolderPlus,
-  GripVertical,
   ArrowLeft,
   Library,
   Menu,
@@ -23,7 +18,6 @@ import {
   PenLine,
   Play,
   Plus,
-  RotateCcw,
   Search,
   Settings,
   Sliders,
@@ -34,11 +28,11 @@ import {
 } from 'lucide-react';
 import { evaluateBackupReminder } from '../core/backup';
 import {
-  createCollectionSection,
   createDefaultHomeSections,
   getBooksForSection,
   isSectionVisibleInMode,
-  reorderSections,
+  isShowHomeSectionsActive,
+  normalizeHomeSections,
 } from '../core/homeSections';
 import {
   ADD_IMPORT_PRESETS,
@@ -58,6 +52,7 @@ import {
   orderShelfEntries,
   organizerShelfKey,
 } from '../core/shelfOrder';
+import { getTabSyncChannel } from '../core/tabSync';
 import { normalizeForSearch } from '../core/textNormalization';
 import { useBookDrag } from '../hooks/useBookDrag';
 import { useSearchIndexerSnapshot } from '../hooks/useSearchIndexerSnapshot';
@@ -77,12 +72,11 @@ import type {
   OrganizerKind,
   OrganizerPaletteId,
   OrganizerTexture,
-  SectionLayout,
-  SectionSortBy,
 } from '../types/ktava';
 import { BookCard } from './BookCard';
 import { BookContextMenu } from './BookContextMenu';
 import { BookInspectModal } from './BookInspectModal';
+import { HomeCustomizePanel } from './HomeCustomizePanel';
 import { InteractiveDotGrid } from './InteractiveDotGrid';
 import { NotebookCover } from './NotebookCover';
 import { OrganizerCard } from './OrganizerCard';
@@ -96,7 +90,14 @@ interface LibraryHomeProps {
   collections: CollectionRecord[];
   settings: AppSettings;
   isImporting: boolean;
+  importProgress?: { current: number; total: number; fileName: string } | null;
   importError: string | null;
+  importNotice?: {
+    tone: 'error' | 'info';
+    message: string;
+    details?: string[];
+  } | null;
+  onDismissImportNotice?: () => void;
   isInstallable: boolean;
   onInstallApp: () => void;
   onImportFiles: (files: FileList | null) => void;
@@ -123,32 +124,13 @@ interface LibraryHomeProps {
   onRenameCollection: (collectionId: string, newName: string) => Promise<void>;
   onDeleteCollection: (collectionId: string) => Promise<void>;
   onSaveBook: (updated: BookRecord) => Promise<void>;
+  onRemoveBook: (contentHash: string) => Promise<void>;
 }
 
-function areSectionsCustomized(sections: HomeSectionConfig[]): boolean {
-  const defaults = createDefaultHomeSections();
-  if (sections.length !== defaults.length) return true;
-  for (let i = 0; i < sections.length; i++) {
-    const a = sections[i];
-    const b = defaults[i];
-    if (
-      a.id !== b.id ||
-      a.kind !== b.kind ||
-      a.visible !== b.visible ||
-      a.layout !== b.layout ||
-      a.limit !== b.limit ||
-      a.sortBy !== b.sortBy
-    ) {
-      return true;
-    }
-  }
-  return false;
-}
-
-const KtavaBrandMark: React.FC = () => (
+const KtavaBrandMark: React.FC<{ collapsed?: boolean }> = ({ collapsed = false }) => (
   <div className="flex items-center gap-2.5 whitespace-nowrap shrink-0">
     <span
-      className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg font-display text-base font-bold shadow-sm"
+      className="kt-sidebar-brand-mark flex h-8 w-8 shrink-0 items-center justify-center rounded-lg font-display text-base font-bold shadow-sm"
       style={{
         backgroundColor: 'var(--kt-accent)',
         color: 'var(--kt-accent-contrast)',
@@ -157,7 +139,17 @@ const KtavaBrandMark: React.FC = () => (
     >
       K
     </span>
-    <span className="font-display text-xl font-bold tracking-tight">Ktava</span>
+    <span
+      className="kt-sidebar-label font-display text-xl font-bold tracking-tight"
+      style={{
+        opacity: collapsed ? 0 : 1,
+        transform: collapsed ? 'translateX(-8px)' : 'translateX(0)',
+        pointerEvents: collapsed ? 'none' : undefined,
+      }}
+      aria-hidden={collapsed || undefined}
+    >
+      Ktava
+    </span>
   </div>
 );
 
@@ -166,7 +158,10 @@ export const LibraryHome: React.FC<LibraryHomeProps> = ({
   collections,
   settings,
   isImporting,
+  importProgress = null,
   importError,
+  importNotice = null,
+  onDismissImportNotice,
   isInstallable,
   onInstallApp,
   onImportFiles,
@@ -183,6 +178,7 @@ export const LibraryHome: React.FC<LibraryHomeProps> = ({
   onRenameCollection,
   onDeleteCollection,
   onSaveBook,
+  onRemoveBook,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [isEditMode, setIsEditMode] = useState(false);
@@ -191,17 +187,10 @@ export const LibraryHome: React.FC<LibraryHomeProps> = ({
     null,
   );
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
-  const [newSectionColName, setNewSectionColName] = useState('');
-  const [quickCollectionName, setQuickCollectionName] = useState('');
-  const [showQuickCollectionForm, setShowQuickCollectionForm] = useState(false);
-  const [showSidebarCollectionForm, setShowSidebarCollectionForm] = useState(false);
-  const [sidebarCollectionName, setSidebarCollectionName] = useState('');
   const [renamingCollectionId, setRenamingCollectionId] = useState<string | null>(
     null,
   );
   const [renamingCollectionName, setRenamingCollectionName] = useState('');
-  const [draggedIndex, setDraggedIndex] = useState<number | null>(null);
-  const [dragOverSectionIndex, setDragOverSectionIndex] = useState<number | null>(null);
   const [libraryHits, setLibraryHits] = useState<LibraryTextSearchHit[]>([]);
   const [isSearchingLibrary, setIsSearchingLibrary] = useState(false);
   const [indexedBooksCount, setIndexedBooksCount] = useState(0);
@@ -226,13 +215,46 @@ export const LibraryHome: React.FC<LibraryHomeProps> = ({
     collection?: CollectionRecord | null;
   } | null>(null);
   const [inspectedBook, setInspectedBook] = useState<BookRecord | null>(null);
+  const [bookPendingRemoval, setBookPendingRemoval] = useState<BookRecord | null>(
+    null,
+  );
+  const [isRemovingBook, setIsRemovingBook] = useState(false);
   const [backupActivityCounts, setBackupActivityCounts] = useState<{
     annotatedPagesCount: number;
     linksCount: number;
   }>({ annotatedPagesCount: 0, linksCount: 0 });
   const [addMenuOpen, setAddMenuOpen] = useState(false);
+  const [sidebarHovered, setSidebarHovered] = useState(false);
+  const [sidebarFocused, setSidebarFocused] = useState(false);
+  const sidebarCollapseTimerRef = useRef<number | null>(null);
   const addMenuRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (sidebarCollapseTimerRef.current !== null) {
+        window.clearTimeout(sidebarCollapseTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleSidebarMouseEnter = () => {
+    if (sidebarCollapseTimerRef.current !== null) {
+      window.clearTimeout(sidebarCollapseTimerRef.current);
+      sidebarCollapseTimerRef.current = null;
+    }
+    setSidebarHovered((prev) => (prev ? prev : true));
+  };
+
+  const handleSidebarMouseLeave = () => {
+    if (sidebarCollapseTimerRef.current !== null) {
+      window.clearTimeout(sidebarCollapseTimerRef.current);
+    }
+    sidebarCollapseTimerRef.current = window.setTimeout(() => {
+      setSidebarHovered(false);
+      sidebarCollapseTimerRef.current = null;
+    }, 220);
+  };
 
   useEffect(() => {
     if (!addMenuOpen) return;
@@ -254,20 +276,34 @@ export const LibraryHome: React.FC<LibraryHomeProps> = ({
 
   useEffect(() => {
     let cancelled = false;
-    void loadAnnotationStatsSummary().then(
-      ({ summaries, nonEmptyPagesCount, linksCount }) => {
-        if (cancelled) return;
-        const hashSet = new Set<string>(summaries.keys());
-        setAnnotationSummaries(summaries);
-        setAnnotatedBookHashes(hashSet);
-        setBackupActivityCounts({
-          annotatedPagesCount: nonEmptyPagesCount,
-          linksCount,
-        });
-      },
-    );
+    const refreshStats = () => {
+      void loadAnnotationStatsSummary().then(
+        ({ summaries, nonEmptyPagesCount, linksCount }) => {
+          if (cancelled) return;
+          const hashSet = new Set<string>(summaries.keys());
+          setAnnotationSummaries(summaries);
+          setAnnotatedBookHashes(hashSet);
+          setBackupActivityCounts({
+            annotatedPagesCount: nonEmptyPagesCount,
+            linksCount,
+          });
+        },
+      );
+    };
+    refreshStats();
+    const unsubscribe = getTabSyncChannel().subscribe((msg) => {
+      if (
+        msg.type === 'page-annotation-saved' ||
+        msg.type === 'link-saved' ||
+        msg.type === 'link-deleted' ||
+        msg.type === 'book-removed'
+      ) {
+        refreshStats();
+      }
+    });
     return () => {
       cancelled = true;
+      unsubscribe();
     };
   }, [books.length, settings.lastBackupAt, inspectedBook?.contentHash]);
 
@@ -421,9 +457,18 @@ export const LibraryHome: React.FC<LibraryHomeProps> = ({
     return books.filter((b) => !b.collectionIds.includes(selectedCollectionFilter));
   }, [books, selectedCollectionFilter]);
 
-  const customSectionsActive = useMemo(
-    () => areSectionsCustomized(settings.homeSections),
-    [settings.homeSections],
+  const normalizedSections = useMemo(
+    () => normalizeHomeSections(settings.homeSections, collections),
+    [settings.homeSections, collections],
+  );
+
+  const showHomeSectionsActive = useMemo(
+    () =>
+      isShowHomeSectionsActive({
+        showHomeSections: settings.showHomeSections,
+        homeSections: normalizedSections,
+      }),
+    [settings.showHomeSections, normalizedSections],
   );
 
   const selectNavView = (view: HomeNavView) => {
@@ -449,26 +494,6 @@ export const LibraryHome: React.FC<LibraryHomeProps> = ({
     setRenamingCollectionId(null);
   };
 
-  const handleQuickCreateCollection = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const trimmed = quickCollectionName.trim();
-    if (!trimmed) return;
-    const created = await onCreateCollection(trimmed);
-    setQuickCollectionName('');
-    setShowQuickCollectionForm(false);
-    selectCollection(created.id);
-  };
-
-  const handleSidebarCreateCollection = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const trimmed = sidebarCollectionName.trim();
-    if (!trimmed) return;
-    const created = await onCreateCollection(trimmed);
-    setSidebarCollectionName('');
-    setShowSidebarCollectionForm(false);
-    selectCollection(created.id);
-  };
-
   const handleAssignBookToCollection = async (
     book: BookRecord,
     targetCollectionId: string,
@@ -487,28 +512,10 @@ export const LibraryHome: React.FC<LibraryHomeProps> = ({
     });
   };
 
-  const updateSection = (
-    sectionId: string,
-    patch: Partial<HomeSectionConfig>,
-  ) => {
-    onUpdateSettings({
-      ...settings,
-      homeSections: settings.homeSections.map((s) =>
-        s.id === sectionId ? { ...s, ...patch } : s,
-      ),
-    });
-  };
-
-  const removeCustomSection = (sectionId: string) => {
-    onUpdateSettings({
-      ...settings,
-      homeSections: settings.homeSections.filter((s) => s.id !== sectionId),
-    });
-  };
-
   const handleRestoreDefaults = () => {
     onUpdateSettings({
       ...settings,
+      showHomeSections: false,
       homeSections: createDefaultHomeSections(),
       homeCardVisibility: {
         showTitle: true,
@@ -520,34 +527,10 @@ export const LibraryHome: React.FC<LibraryHomeProps> = ({
     });
   };
 
-  const handleAddCollectionSection = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const trimmed = newSectionColName.trim();
-    if (!trimmed) return;
-    const existing = collections.find(
-      (c) => c.name.toLocaleLowerCase('pt-BR') === trimmed.toLocaleLowerCase('pt-BR'),
-    );
-    const col = existing ?? (await onCreateCollection(trimmed));
-    const alreadySection = settings.homeSections.some(
-      (s) => s.kind === 'collection' && s.collectionId === col.id,
-    );
-    if (!alreadySection) {
-      onUpdateSettings({
-        ...settings,
-        homeSections: [...settings.homeSections, createCollectionSection(col)],
-      });
-    }
-    setNewSectionColName('');
-  };
-
-  const handleAddExistingCollectionSection = (col: CollectionRecord) => {
-    const already = settings.homeSections.some(
-      (s) => s.kind === 'collection' && s.collectionId === col.id,
-    );
-    if (already) return;
+  const handleResetShelfOrder = () => {
     onUpdateSettings({
       ...settings,
-      homeSections: [...settings.homeSections, createCollectionSection(col)],
+      libraryShelfOrder: [],
     });
   };
 
@@ -774,7 +757,11 @@ export const LibraryHome: React.FC<LibraryHomeProps> = ({
           className="text-sm font-semibold leading-snug text-balance"
           style={{ color: 'var(--kt-text)' }}
         >
-          {isImporting ? 'Importando...' : 'Adicionar'}
+          {isImporting
+            ? importProgress && importProgress.total > 1
+              ? `Importando ${importProgress.current}/${importProgress.total}...`
+              : 'Importando...'
+            : 'Adicionar'}
         </span>
       </button>
 
@@ -782,7 +769,7 @@ export const LibraryHome: React.FC<LibraryHomeProps> = ({
         <div
           role="menu"
           data-testid="add-menu-popover"
-          className="kt-modal absolute top-[calc(100%-6px)] left-2.5 z-50 w-56 overflow-hidden rounded-xl border p-1.5 shadow-2xl backdrop-blur-md sm:left-3"
+          className="kt-popover absolute top-[calc(100%-6px)] left-2.5 z-50 w-56 overflow-hidden rounded-xl border p-1.5 shadow-2xl backdrop-blur-md sm:left-3"
           style={{
             backgroundColor:
               'color-mix(in srgb, var(--kt-surface-elevated) 96%, transparent)',
@@ -1045,7 +1032,10 @@ export const LibraryHome: React.FC<LibraryHomeProps> = ({
 
     if (section.layout === 'carrossel') {
       return (
-        <div className="flex gap-6 overflow-x-auto px-2 pt-4 pb-8">
+        <div
+          className="flex overflow-x-auto px-2 pt-4 pb-8"
+          style={{ gap: 'calc(var(--kt-grid-gap) * 1.25)' }}
+        >
           {sectionBooks.map((book) => (
             <BookCard
               key={book.contentHash}
@@ -1068,10 +1058,11 @@ export const LibraryHome: React.FC<LibraryHomeProps> = ({
 
     return (
       <div
-        className="grid gap-x-6 gap-y-10 pt-3 pb-6"
+        className="grid pt-3 pb-6"
         style={{
-          gridTemplateColumns:
-            'repeat(auto-fill, minmax(max(var(--kt-cover-min-px), 178px), 1fr))',
+          columnGap: 'calc(var(--kt-grid-gap) * 1.25)',
+          rowGap: 'calc(var(--kt-grid-gap) * 1.85)',
+          gridTemplateColumns: 'repeat(auto-fill, minmax(var(--kt-cover-min-px), 1fr))',
         }}
       >
         {sectionBooks.map((book) => (
@@ -1094,7 +1085,16 @@ export const LibraryHome: React.FC<LibraryHomeProps> = ({
     );
   };
 
+  const sidebarAutoCollapse = settings.sidebarAutoCollapse ?? true;
+  const isSidebarExpanded =
+    !sidebarAutoCollapse ||
+    sidebarHovered ||
+    sidebarFocused ||
+    organizerMenuState !== null ||
+    activeDrag?.phase === 'dragging';
+
   const renderSidebarContent = (isDrawer = false) => {
+    const collapsed = !isDrawer && !isSidebarExpanded;
     const navItems: Array<{
       id: HomeNavView;
       label: string;
@@ -1130,14 +1130,14 @@ export const LibraryHome: React.FC<LibraryHomeProps> = ({
     return (
       <div className="flex h-full flex-col justify-between gap-6 px-3.5 py-5">
         <div className="flex min-h-0 flex-1 flex-col gap-6">
-          <div className="flex items-center justify-between px-1.5">
-            <KtavaBrandMark />
+          <div className="flex items-center justify-between pl-[2px]">
+            <KtavaBrandMark collapsed={collapsed} />
             {isDrawer && (
               <button
                 type="button"
                 onClick={() => setMobileMenuOpen(false)}
                 aria-label="Fechar menu"
-                className="flex h-8 w-8 items-center justify-center rounded-lg border"
+                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border"
                 style={{
                   borderColor: 'var(--kt-border)',
                   backgroundColor: 'var(--kt-surface-elevated)',
@@ -1150,7 +1150,7 @@ export const LibraryHome: React.FC<LibraryHomeProps> = ({
           </div>
 
           <nav aria-label="Navegação da biblioteca" className="space-y-1">
-            {navItems.map((item) => {
+            {navItems.map((item, idx) => {
               const active = !activeCollection && homeNavView === item.id;
               return (
                 <button
@@ -1159,33 +1159,47 @@ export const LibraryHome: React.FC<LibraryHomeProps> = ({
                   data-testid={isDrawer ? undefined : `sidebar-nav-${item.id}`}
                   data-active={active ? 'true' : undefined}
                   aria-current={active ? 'page' : undefined}
+                  aria-label={item.label}
+                  title={collapsed ? item.label : undefined}
                   onClick={() => selectNavView(item.id)}
-                  className="kt-sidebar-item flex w-full items-center justify-between gap-2 rounded-lg border px-3 py-2 text-sm font-medium whitespace-nowrap"
+                  className="kt-sidebar-item flex h-9 w-full items-center justify-between gap-2 overflow-hidden rounded-lg border border-transparent px-[9px] text-sm font-medium whitespace-nowrap"
                   style={{
                     backgroundColor: active
-                      ? 'color-mix(in srgb, var(--kt-accent) 16%, transparent)'
-                      : 'transparent',
-                    borderColor: active
-                      ? 'color-mix(in srgb, var(--kt-accent) 42%, transparent)'
+                      ? 'color-mix(in srgb, var(--kt-text) 7.5%, transparent)'
                       : 'transparent',
                     color: active ? 'var(--kt-text)' : 'var(--kt-text-muted)',
                   }}
                 >
-                  <span className="flex items-center gap-2.5 truncate">
+                  <span className="flex min-w-0 items-center gap-2.5">
                     <span
-                      className="shrink-0"
+                      className="flex h-4 w-4 shrink-0 items-center justify-center"
                       style={{ color: active ? 'var(--kt-accent)' : 'currentColor' }}
                     >
                       {item.icon}
                     </span>
-                    <span className="truncate">{item.label}</span>
-                  </span>
-                  {item.count > 0 && (
                     <span
-                      className="font-mono-tabular text-[11px]"
-                      style={{
-                        color: active ? 'var(--kt-accent)' : 'var(--kt-text-muted)',
-                      }}
+                      className="kt-sidebar-label truncate"
+                      style={
+                        {
+                          '--kt-stagger-idx': idx + 1,
+                          opacity: collapsed ? 0 : 1,
+                          transform: collapsed ? 'translateX(-8px)' : 'translateX(0)',
+                        } as React.CSSProperties
+                      }
+                      aria-hidden={collapsed || undefined}
+                    >
+                      {item.label}
+                    </span>
+                  </span>
+                  {item.count > 0 && !collapsed && (
+                    <span
+                      className="kt-sidebar-label font-mono-tabular text-[11px]"
+                      style={
+                        {
+                          '--kt-stagger-idx': idx + 1,
+                          color: 'var(--kt-text-muted)',
+                        } as React.CSSProperties
+                      }
                     >
                       {item.count}
                     </span>
@@ -1200,13 +1214,23 @@ export const LibraryHome: React.FC<LibraryHomeProps> = ({
             className="flex min-h-0 flex-1 flex-col gap-2 border-t pt-4"
             style={{ borderColor: 'var(--kt-border)' }}
           >
-            <div className="flex items-center justify-between px-2">
-              <span
-                className="text-[11px] font-semibold tracking-wide"
-                style={{ color: 'var(--kt-text-muted)' }}
-              >
-                Organizadores
-              </span>
+            <div
+              className="flex h-7 items-center justify-between overflow-hidden"
+              style={{ paddingLeft: collapsed ? 0 : '0.5625rem' }}
+            >
+              {!collapsed && (
+                <span
+                  className="kt-sidebar-label truncate text-[11px] font-semibold tracking-wide"
+                  style={
+                    {
+                      '--kt-stagger-idx': 4,
+                      color: 'var(--kt-text-muted)',
+                    } as React.CSSProperties
+                  }
+                >
+                  Organizadores
+                </span>
+              )}
               <button
                 type="button"
                 data-testid={isDrawer ? undefined : 'sidebar-new-organizer-btn'}
@@ -1216,68 +1240,35 @@ export const LibraryHome: React.FC<LibraryHomeProps> = ({
                 }}
                 aria-label="Criar novo organizador"
                 title="Novo organizador (pasta, caixa ou box)"
-                className="kt-sidebar-item flex h-6 w-6 items-center justify-center rounded-md"
-                style={{ color: 'var(--kt-text-muted)' }}
+                className="kt-sidebar-item flex shrink-0 items-center justify-center rounded-lg"
+                style={{
+                  color: 'var(--kt-text-muted)',
+                  width: collapsed ? '36px' : '24px',
+                  height: collapsed ? '32px' : '24px',
+                }}
               >
                 <Plus size={14} strokeWidth={1.8} />
               </button>
             </div>
 
-            {showSidebarCollectionForm && (
-              <form
-                onSubmit={handleSidebarCreateCollection}
-                className="flex items-center gap-1 px-1"
-              >
-                <input
-                  type="text"
-                  autoFocus
-                  value={sidebarCollectionName}
-                  onChange={(e) => setSidebarCollectionName(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Escape') {
-                      setShowSidebarCollectionForm(false);
-                      setSidebarCollectionName('');
-                    }
-                  }}
-                  placeholder="Nome da coleção..."
-                  aria-label="Nome da nova coleção"
-                  className="min-w-0 flex-1 rounded-lg border px-2 py-1 text-xs outline-none"
-                  style={{
-                    backgroundColor: 'var(--kt-surface-elevated)',
-                    borderColor: 'var(--kt-accent)',
-                    color: 'var(--kt-text)',
-                  }}
-                />
-                <button
-                  type="submit"
-                  aria-label="Confirmar coleção"
-                  className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg"
-                  style={{
-                    backgroundColor: 'var(--kt-accent)',
-                    color: 'var(--kt-accent-contrast)',
-                  }}
-                >
-                  <Check size={13} />
-                </button>
-              </form>
-            )}
-
-            <div className="min-h-0 flex-1 space-y-0.5 overflow-y-auto pr-0.5">
+            <div className="min-h-0 flex-1 space-y-0.5 overflow-x-hidden overflow-y-auto pr-0.5">
               {collections.length === 0 ? (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMobileMenuOpen(false);
-                    setOrganizerModalState({ mode: 'create', collection: null });
-                  }}
-                  className="kt-sidebar-item flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs"
-                  style={{ color: 'var(--kt-text-muted)' }}
-                >
-                  <FolderPlus size={14} strokeWidth={1.6} />
-                  <span>Novo organizador</span>
-                </button>
+                !collapsed && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMobileMenuOpen(false);
+                      setOrganizerModalState({ mode: 'create', collection: null });
+                    }}
+                    className="kt-sidebar-item flex w-full items-center gap-2 overflow-hidden rounded-lg px-2.5 py-1.5 text-left text-xs whitespace-nowrap"
+                    style={{ color: 'var(--kt-text-muted)' }}
+                  >
+                    <FolderPlus size={14} strokeWidth={1.6} className="shrink-0" />
+                    <span className="kt-sidebar-label truncate">Novo organizador</span>
+                  </button>
+                )
               ) : (
-                collections.map((col) => {
+                collections.map((col, idx) => {
                   const count = books.filter((b) =>
                     b.collectionIds.includes(col.id),
                   ).length;
@@ -1300,39 +1291,59 @@ export const LibraryHome: React.FC<LibraryHomeProps> = ({
                       type="button"
                       data-organizer-sidebar-drop-id={col.id}
                       data-drop-hover={isSidebarDropTarget ? 'true' : 'false'}
+                      aria-label={col.name}
+                      title={collapsed ? `${col.name} (${count})` : undefined}
                       onClick={() => selectCollection(col.id)}
                       onContextMenu={(e) => {
                         e.preventDefault();
                         handleOpenOrganizerContextMenu(col, e.clientX, e.clientY);
                       }}
-                      className="kt-transition flex w-full items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-xs font-medium whitespace-nowrap"
+                      className="kt-sidebar-item flex h-8 w-full items-center justify-between gap-2 overflow-hidden rounded-lg border px-[9px] text-xs font-medium whitespace-nowrap"
                       style={{
                         backgroundColor: isSidebarDropTarget
-                          ? 'color-mix(in srgb, var(--kt-accent) 24%, transparent)'
+                          ? 'color-mix(in srgb, var(--kt-accent) 18%, transparent)'
                           : active
-                            ? 'color-mix(in srgb, var(--kt-accent) 14%, transparent)'
+                            ? 'color-mix(in srgb, var(--kt-text) 7.5%, transparent)'
                             : 'transparent',
                         borderColor: isSidebarDropTarget
                           ? 'var(--kt-accent)'
-                          : active
-                            ? 'color-mix(in srgb, var(--kt-accent) 36%, transparent)'
-                            : 'transparent',
+                          : 'transparent',
                         color:
                           isSidebarDropTarget || active
                             ? 'var(--kt-text)'
                             : 'var(--kt-text-muted)',
                       }}
                     >
-                      <span className="flex min-w-0 items-center gap-2 truncate">
-                        <Icon
-                          size={14}
-                          strokeWidth={1.75}
-                          className="shrink-0"
-                          style={{ color: colPalette.base }}
-                        />
-                        <span className="truncate">{col.name}</span>
+                      <span className="flex min-w-0 items-center gap-2.5 truncate">
+                        <span className="flex h-4 w-4 shrink-0 items-center justify-center">
+                          <Icon
+                            size={15}
+                            strokeWidth={1.75}
+                            style={{ color: colPalette.base }}
+                          />
+                        </span>
+                        <span
+                          className="kt-sidebar-label truncate"
+                          style={
+                            {
+                              '--kt-stagger-idx': Math.min(idx + 5, 10),
+                              opacity: collapsed ? 0 : 1,
+                              transform: collapsed ? 'translateX(-8px)' : 'translateX(0)',
+                            } as React.CSSProperties
+                          }
+                          aria-hidden={collapsed || undefined}
+                        >
+                          {col.name}
+                        </span>
                       </span>
-                      <span className="font-mono-tabular text-[11px]">{count}</span>
+                      {!collapsed && (
+                        <span
+                          className="kt-sidebar-label font-mono-tabular text-[11px]"
+                          style={{ '--kt-stagger-idx': Math.min(idx + 5, 10) } as React.CSSProperties}
+                        >
+                          {count}
+                        </span>
+                      )}
                     </button>
                   );
                 })
@@ -1353,12 +1364,27 @@ export const LibraryHome: React.FC<LibraryHomeProps> = ({
               setMobileMenuOpen(false);
               onOpenBackupModal('backup');
             }}
-            title="Backup e restauração da biblioteca (.zip)"
-            className="kt-sidebar-item flex w-full items-center gap-2.5 rounded-lg border border-transparent px-3 py-2 text-sm font-medium whitespace-nowrap"
+            aria-label="Backup"
+            title={collapsed ? 'Backup e restauração (.zip)' : 'Backup e restauração da biblioteca (.zip)'}
+            className="kt-sidebar-item flex h-9 w-full items-center gap-2.5 overflow-hidden rounded-lg border border-transparent px-[9px] text-sm font-medium whitespace-nowrap"
             style={{ color: 'var(--kt-text-muted)' }}
           >
-            <Archive size={16} strokeWidth={1.75} />
-            <span>Backup</span>
+            <span className="flex h-4 w-4 shrink-0 items-center justify-center">
+              <Archive size={16} strokeWidth={1.75} />
+            </span>
+            <span
+              className="kt-sidebar-label truncate"
+              style={
+                {
+                  '--kt-stagger-idx': 6,
+                  opacity: collapsed ? 0 : 1,
+                  transform: collapsed ? 'translateX(-8px)' : 'translateX(0)',
+                } as React.CSSProperties
+              }
+              aria-hidden={collapsed || undefined}
+            >
+              Backup
+            </span>
           </button>
 
           <button
@@ -1369,39 +1395,32 @@ export const LibraryHome: React.FC<LibraryHomeProps> = ({
             }}
             aria-label="Configurações"
             title="Configurações"
-            className="kt-sidebar-item flex w-full items-center gap-2.5 rounded-lg border border-transparent px-3 py-2 text-sm font-medium whitespace-nowrap"
+            className="kt-sidebar-item flex h-9 w-full items-center gap-2.5 overflow-hidden rounded-lg border border-transparent px-[9px] text-sm font-medium whitespace-nowrap"
             style={{ color: 'var(--kt-text-muted)' }}
           >
-            <Settings size={16} strokeWidth={1.75} />
-            <span>Configurações</span>
+            <span className="flex h-4 w-4 shrink-0 items-center justify-center">
+              <Settings size={16} strokeWidth={1.75} />
+            </span>
+            <span
+              className="kt-sidebar-label truncate"
+              style={
+                {
+                  '--kt-stagger-idx': 7,
+                  opacity: collapsed ? 0 : 1,
+                  transform: collapsed ? 'translateX(-8px)' : 'translateX(0)',
+                } as React.CSSProperties
+              }
+              aria-hidden={collapsed || undefined}
+            >
+              Configurações
+            </span>
           </button>
         </div>
       </div>
     );
   };
 
-  const pageHeading = activeCollection
-    ? activeCollection.name
-    : homeNavView === 'favoritos'
-      ? 'Favoritos'
-      : homeNavView === 'recentes'
-        ? 'Recentes'
-        : homeNavView === 'anotacoes'
-          ? 'Anotações'
-          : 'Biblioteca';
-
-  const pageSubtitle = activeCollection
-    ? `${collectionFilteredBooks.length} ${collectionFilteredBooks.length === 1 ? 'livro' : 'livros'} nesta coleção.`
-    : homeNavView === 'favoritos'
-      ? 'Seus livros marcados para acesso rápido.'
-      : homeNavView === 'recentes'
-        ? 'Retome exatamente de onde parou.'
-        : homeNavView === 'anotacoes'
-          ? 'Livros com marcações, notas ou ligações salvas.'
-          : 'Seus documentos, sempre ao seu alcance.';
-
-  const showPrimaryGrid =
-    !activeCollection && !normalizedQuery && !isEditMode;
+  const showPrimaryGrid = !activeCollection && !normalizedQuery;
 
   const displayedViewBooks =
     homeNavView === 'favoritos'
@@ -1411,18 +1430,6 @@ export const LibraryHome: React.FC<LibraryHomeProps> = ({
         : homeNavView === 'anotacoes'
           ? annotatedBooks
           : sortedAllBooks;
-
-  const filterTabs: Array<{
-    id: HomeNavView;
-    label: string;
-    count: number;
-    testId: string;
-  }> = [
-    { id: 'biblioteca', label: 'Todos', count: books.length, testId: 'collection-filter-all' },
-    { id: 'recentes', label: 'Recentes', count: recentBooks.length, testId: 'nav-filter-recentes' },
-    { id: 'favoritos', label: 'Favoritos', count: favoriteBooks.length, testId: 'nav-filter-favoritos' },
-    { id: 'anotacoes', label: 'Anotações', count: annotatedBooks.length, testId: 'nav-filter-anotacoes' },
-  ];
 
   return (
     <div className="relative flex min-h-screen w-full overflow-x-clip">
@@ -1441,13 +1448,41 @@ export const LibraryHome: React.FC<LibraryHomeProps> = ({
         data-testid="pdf-file-input"
       />
 
+      {/* Espaçador no fluxo (evita reflow ao expandir no hover) */}
+      <div
+        aria-hidden="true"
+        className="kt-sidebar-shell hidden shrink-0 md:block"
+        style={{ width: sidebarAutoCollapse ? '64px' : '228px' }}
+      />
+
       {/* Barra lateral esquerda (desktop) */}
       <aside
         data-testid="library-sidebar"
-        className="sticky top-0 z-20 hidden h-screen w-[228px] shrink-0 flex-col border-r backdrop-blur-md md:flex"
+        data-auto-collapse={sidebarAutoCollapse ? 'true' : 'false'}
+        data-expanded={isSidebarExpanded ? 'true' : 'false'}
+        onMouseEnter={sidebarAutoCollapse ? handleSidebarMouseEnter : undefined}
+        onMouseMove={sidebarAutoCollapse ? handleSidebarMouseEnter : undefined}
+        onMouseLeave={sidebarAutoCollapse ? handleSidebarMouseLeave : undefined}
+        onFocusCapture={() => {
+          if (sidebarAutoCollapse) setSidebarFocused(true);
+        }}
+        onBlurCapture={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+            setSidebarFocused(false);
+          }
+        }}
+        className="kt-sidebar-shell fixed top-0 left-0 z-40 hidden h-screen flex-col overflow-hidden border-r backdrop-blur-md md:flex"
         style={{
-          backgroundColor: 'color-mix(in srgb, var(--kt-surface) 82%, transparent)',
+          width: isSidebarExpanded ? '228px' : '64px',
+          backgroundColor:
+            sidebarAutoCollapse && isSidebarExpanded
+              ? 'color-mix(in srgb, var(--kt-surface) 95%, transparent)'
+              : 'color-mix(in srgb, var(--kt-surface) 82%, transparent)',
           borderColor: 'var(--kt-border)',
+          boxShadow:
+            sidebarAutoCollapse && isSidebarExpanded
+              ? '10px 0 32px -12px rgba(0, 0, 0, 0.45)'
+              : 'none',
         }}
       >
         {renderSidebarContent(false)}
@@ -1514,7 +1549,7 @@ export const LibraryHome: React.FC<LibraryHomeProps> = ({
                   onChange={(e) => setSearchQuery(e.target.value)}
                   placeholder="Buscar na biblioteca..."
                   aria-label="Buscar na biblioteca"
-                  className="w-full rounded-lg border py-2 pr-3 pl-9 text-sm outline-none kt-transition focus:border-[var(--kt-accent)]"
+                  className="h-9 w-full rounded-lg border pr-3 pl-9 text-sm outline-none kt-transition focus:border-[var(--kt-accent)]"
                   style={{
                     backgroundColor: 'color-mix(in srgb, var(--kt-surface) 85%, transparent)',
                     borderColor: 'var(--kt-border)',
@@ -1529,15 +1564,17 @@ export const LibraryHome: React.FC<LibraryHomeProps> = ({
             </div>
 
             <div className="flex shrink-0 items-center gap-2">
-              {books.length > 0 && !activeCollection && homeNavView === 'biblioteca' && (
+              {(books.length > 0 || collections.length > 0) &&
+                !activeCollection &&
+                homeNavView === 'biblioteca' && (
                 <button
                   type="button"
                   data-testid="toggle-customize-btn"
                   onClick={() => setIsEditMode((v) => !v)}
                   aria-pressed={isEditMode}
                   aria-label={isEditMode ? 'Concluir personalização' : 'Personalizar'}
-                  title="Personalizar seções da biblioteca"
-                  className="kt-btn flex items-center gap-1.5 rounded-lg border px-2.5 py-2 text-xs font-medium whitespace-nowrap sm:px-3"
+                  title="Personalizar tela inicial"
+                  className="kt-btn flex h-9 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium whitespace-nowrap sm:px-3"
                   style={{
                     borderColor: isEditMode ? 'var(--kt-accent)' : 'var(--kt-border)',
                     backgroundColor: isEditMode
@@ -1558,7 +1595,7 @@ export const LibraryHome: React.FC<LibraryHomeProps> = ({
                   type="button"
                   onClick={onInstallApp}
                   title="Instalar Ktava como aplicativo"
-                  className="kt-btn hidden items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-medium whitespace-nowrap sm:flex"
+                  className="kt-btn hidden h-9 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium whitespace-nowrap sm:flex"
                   style={{
                     borderColor: 'var(--kt-border)',
                     backgroundColor: 'color-mix(in srgb, var(--kt-surface) 88%, transparent)',
@@ -1574,14 +1611,20 @@ export const LibraryHome: React.FC<LibraryHomeProps> = ({
                 onClick={() => onOpenNativePicker()}
                 disabled={isImporting}
                 title="Abrir ou importar arquivo PDF"
-                className="kt-btn-primary flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold whitespace-nowrap disabled:opacity-60"
+                className="kt-btn-primary flex h-9 items-center gap-1.5 rounded-lg px-3.5 text-xs font-semibold whitespace-nowrap disabled:opacity-60"
                 style={{
                   backgroundColor: 'var(--kt-accent)',
                   color: 'var(--kt-accent-contrast)',
                 }}
               >
                 <Plus size={14} strokeWidth={2.2} />
-                <span>{isImporting ? 'Importando...' : 'Abrir PDF'}</span>
+                <span>
+                  {isImporting
+                    ? importProgress && importProgress.total > 1
+                      ? `Importando ${importProgress.current}/${importProgress.total}...`
+                      : 'Importando...'
+                    : 'Abrir PDF'}
+                </span>
               </button>
             </div>
           </div>
@@ -1589,23 +1632,60 @@ export const LibraryHome: React.FC<LibraryHomeProps> = ({
 
         {/* Área principal */}
         <main className="flex w-full flex-1 flex-col px-5 py-7 sm:px-7">
-          {importError && (
-            <div
-              role="alert"
-              className="mb-5 rounded-xl border px-4 py-3 text-sm text-red-400 backdrop-blur-sm"
-              style={{
-                backgroundColor: 'color-mix(in srgb, var(--kt-surface) 90%, transparent)',
-                borderColor: 'var(--kt-border)',
-              }}
-            >
-              {importError}
-            </div>
-          )}
+          {(() => {
+            const notice =
+              importNotice ??
+              (importError
+                ? { tone: 'error' as const, message: importError }
+                : null);
+            if (!notice) return null;
+            return (
+              <div
+                role={notice.tone === 'error' ? 'alert' : 'status'}
+                data-testid="library-import-notice"
+                className={`kt-toast-in mb-5 flex items-start justify-between gap-3 rounded-xl border px-4 py-3 text-sm backdrop-blur-sm ${
+                  notice.tone === 'error' ? 'text-red-400' : ''
+                }`}
+                style={{
+                  backgroundColor: 'color-mix(in srgb, var(--kt-surface) 90%, transparent)',
+                  borderColor:
+                    notice.tone === 'error'
+                      ? 'var(--kt-border)'
+                      : 'var(--kt-accent)',
+                  color: notice.tone === 'error' ? undefined : 'var(--kt-text)',
+                }}
+              >
+                <div className="min-w-0 flex-1 space-y-1">
+                  <p>{notice.message}</p>
+                  {notice.details && notice.details.length > 0 && (
+                    <ul className="list-disc space-y-0.5 pl-4 text-xs opacity-90">
+                      {notice.details.map((detail, idx) => (
+                        <li key={idx} className="break-words">
+                          {detail}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+                {onDismissImportNotice && (
+                  <button
+                    type="button"
+                    onClick={onDismissImportNotice}
+                    aria-label="Fechar aviso"
+                    className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md hover:opacity-75"
+                    style={{ color: 'var(--kt-text-muted)' }}
+                  >
+                    <X size={14} />
+                  </button>
+                )}
+              </div>
+            );
+          })()}
 
           {backupReminder.shouldRemind && (
             <div
               data-testid="backup-reminder-banner"
-              className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-xl border px-4 py-2.5 text-xs backdrop-blur-sm"
+              className="kt-toast-in mb-5 flex flex-wrap items-center justify-between gap-3 rounded-xl border px-4 py-2.5 text-xs backdrop-blur-sm"
               style={{
                 backgroundColor: 'color-mix(in srgb, var(--kt-surface) 90%, transparent)',
                 borderColor: 'var(--kt-border)',
@@ -1753,10 +1833,12 @@ export const LibraryHome: React.FC<LibraryHomeProps> = ({
                     Livros por título
                   </h3>
                   <div
-                    className="grid gap-x-6 gap-y-10 pt-3 pb-8"
+                    className="grid pt-3 pb-8"
                     style={{
+                      columnGap: 'calc(var(--kt-grid-gap) * 1.25)',
+                      rowGap: 'calc(var(--kt-grid-gap) * 1.85)',
                       gridTemplateColumns:
-                        'repeat(auto-fill, minmax(max(var(--kt-cover-min-px), 178px), 1fr))',
+                        'repeat(auto-fill, minmax(var(--kt-cover-min-px), 1fr))',
                     }}
                   >
                     {titleSearchResults.map((book) => (
@@ -1957,10 +2039,12 @@ export const LibraryHome: React.FC<LibraryHomeProps> = ({
               </div>
 
               <div
-                className="grid gap-x-6 gap-y-10 pt-3 pb-8"
+                className="grid pt-3 pb-8"
                 style={{
+                  columnGap: 'calc(var(--kt-grid-gap) * 1.25)',
+                  rowGap: 'calc(var(--kt-grid-gap) * 1.85)',
                   gridTemplateColumns:
-                    'repeat(auto-fill, minmax(max(var(--kt-cover-min-px), 178px), 1fr))',
+                    'repeat(auto-fill, minmax(var(--kt-cover-min-px), 1fr))',
                 }}
               >
                 {renderAddFileTile(true)}
@@ -2070,13 +2154,31 @@ export const LibraryHome: React.FC<LibraryHomeProps> = ({
             </section>
           ) : showPrimaryGrid ? (
             <div className="flex flex-col gap-9">
+              {homeNavView === 'biblioteca' && isEditMode && (
+                <HomeCustomizePanel
+                  settings={settings}
+                  books={books}
+                  collections={collections}
+                  sections={normalizedSections}
+                  onUpdateSettings={onUpdateSettings}
+                  onRestoreDefaults={handleRestoreDefaults}
+                  onResetShelfOrder={handleResetShelfOrder}
+                  onCreateOrganizer={() =>
+                    setOrganizerModalState({ mode: 'create', collection: null })
+                  }
+                  onClose={() => setIsEditMode(false)}
+                />
+              )}
+
               {/* Superfície limpa com organizadores de escritório e livros avulsos */}
               <div
                 data-testid="library-book-grid"
-                className="grid gap-x-7 gap-y-11 pt-2 pb-10"
+                className="grid pt-2 pb-10"
                 style={{
+                  columnGap: 'calc(var(--kt-grid-gap) * 1.35)',
+                  rowGap: 'calc(var(--kt-grid-gap) * 2)',
                   gridTemplateColumns:
-                    'repeat(auto-fill, minmax(max(var(--kt-cover-min-px), 182px), 1fr))',
+                    'repeat(auto-fill, minmax(var(--kt-cover-min-px), 1fr))',
                 }}
               >
                 {(homeNavView === 'biblioteca' || books.length === 0) &&
@@ -2161,427 +2263,39 @@ export const LibraryHome: React.FC<LibraryHomeProps> = ({
                 </div>
               )}
 
-              {/* Exibe seções personalizadas apenas se o usuário tiver alterado a disposição padrão */}
-              {homeNavView === 'biblioteca' && customSectionsActive && books.length > 0 && (
-                <div className="flex flex-col border-t pt-7" style={{ gap: 'var(--kt-section-gap)', borderColor: 'var(--kt-border)' }}>
-                  {settings.homeSections.map((section) => {
-                    const visibleNow = isSectionVisibleInMode(
-                      section,
-                      books,
-                      collections,
-                      false,
-                    );
-                    if (!visibleNow) return null;
-                    return (
-                      <section key={section.id} className="space-y-3.5">
-                        <h2 className="font-display text-base font-semibold tracking-tight">
-                          {section.title}
-                        </h2>
-                        {renderSectionContent(section)}
-                      </section>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-          ) : (
-            /* Modo de personalização de seções */
-            <div className="flex flex-col" style={{ gap: 'var(--kt-section-gap)' }}>
-              <section
-                aria-label="Opções de personalização da biblioteca"
-                className="space-y-4 rounded-xl border p-4 backdrop-blur-sm"
-                style={{
-                  backgroundColor: 'color-mix(in srgb, var(--kt-surface) 92%, transparent)',
-                  borderColor: 'var(--kt-border)',
-                }}
-              >
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div>
-                    <h2 className="font-display text-base font-semibold">
-                      Personalizar biblioteca
-                    </h2>
-                    <p className="text-xs" style={{ color: 'var(--kt-text-muted)' }}>
-                      Arraste as seções para reordenar, escolha o formato e defina quais detalhes aparecem nos livros.
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={handleRestoreDefaults}
-                    title="Restaura seções, visibilidade e ordem padrão da estante"
-                    className="kt-btn flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium"
+              {/* Seções extras abaixo da estante (exibidas explicitamente via showHomeSections) */}
+              {homeNavView === 'biblioteca' &&
+                showHomeSectionsActive &&
+                (books.length > 0 || collections.length > 0) && (
+                  <div
+                    data-testid="home-custom-sections"
+                    className="flex flex-col border-t pt-7"
                     style={{
+                      gap: 'var(--kt-section-gap)',
                       borderColor: 'var(--kt-border)',
-                      backgroundColor: 'var(--kt-surface-elevated)',
-                      color: 'var(--kt-text)',
                     }}
                   >
-                    <RotateCcw size={13} strokeWidth={1.75} />
-                    <span>Restaurar padrão</span>
-                  </button>
-                </div>
-
-                <div
-                  className="flex flex-wrap items-center gap-x-5 gap-y-2 border-t pt-3 text-xs"
-                  style={{ borderColor: 'var(--kt-border)' }}
-                >
-                  <span className="font-medium" style={{ color: 'var(--kt-text-muted)' }}>
-                    Exibir nos cartões:
-                  </span>
-                  <label className="flex cursor-pointer items-center gap-2">
-                    <input
-                      type="checkbox"
-                      checked={settings.homeCardVisibility.showTitle}
-                      onChange={(e) =>
-                        onUpdateSettings({
-                          ...settings,
-                          homeCardVisibility: {
-                            ...settings.homeCardVisibility,
-                            showTitle: e.target.checked,
-                          },
-                        })
-                      }
-                      className="accent-[var(--kt-accent)]"
-                    />
-                    <span>Título (dica e lista)</span>
-                  </label>
-                  <label className="flex cursor-pointer items-center gap-2">
-                    <input
-                      type="checkbox"
-                      checked={settings.homeCardVisibility.showProgress}
-                      onChange={(e) =>
-                        onUpdateSettings({
-                          ...settings,
-                          homeCardVisibility: {
-                            ...settings.homeCardVisibility,
-                            showProgress: e.target.checked,
-                          },
-                        })
-                      }
-                      className="accent-[var(--kt-accent)]"
-                    />
-                    <span>Progresso (lista)</span>
-                  </label>
-                  <label className="flex cursor-pointer items-center gap-2">
-                    <input
-                      type="checkbox"
-                      checked={settings.homeCardVisibility.showLastRead}
-                      onChange={(e) =>
-                        onUpdateSettings({
-                          ...settings,
-                          homeCardVisibility: {
-                            ...settings.homeCardVisibility,
-                            showLastRead: e.target.checked,
-                          },
-                        })
-                      }
-                      className="accent-[var(--kt-accent)]"
-                    />
-                    <span>Última leitura (lista)</span>
-                  </label>
-                </div>
-
-                <div
-                  className="flex flex-col gap-3 border-t pt-3 sm:flex-row sm:items-center"
-                  style={{ borderColor: 'var(--kt-border)' }}
-                >
-                  <form
-                    onSubmit={handleAddCollectionSection}
-                    className="flex flex-1 items-center gap-2"
-                  >
-                    <input
-                      type="text"
-                      value={newSectionColName}
-                      onChange={(e) => setNewSectionColName(e.target.value)}
-                      placeholder="Criar seção a partir de organizador (ex.: Teologia)"
-                      className="w-full max-w-sm rounded-lg border px-3 py-1.5 text-xs outline-none focus:border-[var(--kt-accent)]"
-                      style={{
-                        backgroundColor: 'var(--kt-surface-elevated)',
-                        borderColor: 'var(--kt-border)',
-                        color: 'var(--kt-text)',
-                      }}
-                    />
-                    <button
-                      type="submit"
-                      disabled={!newSectionColName.trim()}
-                      className="kt-btn flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium whitespace-nowrap disabled:opacity-40"
-                      style={{
-                        borderColor: 'var(--kt-border)',
-                        backgroundColor: 'var(--kt-surface-elevated)',
-                        color: 'var(--kt-text)',
-                      }}
-                    >
-                      <FolderPlus size={14} strokeWidth={1.75} />
-                      <span>Adicionar seção</span>
-                    </button>
-                  </form>
-
-                  {collections.length > 0 && (
-                    <div className="flex flex-wrap items-center gap-1.5 text-xs">
-                      <span style={{ color: 'var(--kt-text-muted)' }}>Organizadores:</span>
-                      {collections.map((col) => {
-                        const already = settings.homeSections.some(
-                          (s) => s.kind === 'collection' && s.collectionId === col.id,
-                        );
-                        return (
-                          <button
-                            key={col.id}
-                            type="button"
-                            disabled={already}
-                            onClick={() => handleAddExistingCollectionSection(col)}
-                            className="kt-btn rounded-md border px-2 py-1 text-xs disabled:opacity-40"
-                            style={{
-                              borderColor: 'var(--kt-border)',
-                              backgroundColor: 'var(--kt-surface-elevated)',
-                              color: 'var(--kt-text)',
-                            }}
-                          >
-                            + {col.name}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
-              </section>
-
-              {settings.homeSections.map((section, index) => {
-                const visibleNow = isSectionVisibleInMode(
-                  section,
-                  books,
-                  collections,
-                  true,
-                );
-                if (!visibleNow) return null;
-
-                const supportsLayoutAndSort =
-                  section.kind !== 'continue_reading' &&
-                  section.kind !== 'collections_overview';
-                const isDropTarget =
-                  draggedIndex !== null &&
-                  dragOverSectionIndex === index &&
-                  draggedIndex !== index;
-
-                return (
-                  <section
-                    key={section.id}
-                    draggable
-                    onDragStart={() => setDraggedIndex(index)}
-                    onDragEnd={() => {
-                      setDraggedIndex(null);
-                      setDragOverSectionIndex(null);
-                    }}
-                    onDragOver={(e) => {
-                      e.preventDefault();
-                      if (draggedIndex !== null && dragOverSectionIndex !== index) {
-                        setDragOverSectionIndex(index);
-                      }
-                    }}
-                    onDragLeave={() => {
-                      if (dragOverSectionIndex === index) {
-                        setDragOverSectionIndex(null);
-                      }
-                    }}
-                    onDrop={() => {
-                      if (draggedIndex !== null && draggedIndex !== index) {
-                        onUpdateSettings({
-                          ...settings,
-                          homeSections: reorderSections(
-                            settings.homeSections,
-                            draggedIndex,
-                            index,
-                          ),
-                        });
-                      }
-                      setDraggedIndex(null);
-                      setDragOverSectionIndex(null);
-                    }}
-                    className="space-y-3.5 rounded-xl border border-dashed p-4 backdrop-blur-[2px] kt-transition"
-                    style={{
-                      borderColor: isDropTarget ? 'var(--kt-accent)' : 'var(--kt-border)',
-                      backgroundColor: isDropTarget
-                        ? 'color-mix(in srgb, var(--kt-accent) 8%, var(--kt-surface))'
-                        : 'color-mix(in srgb, var(--kt-surface) 60%, transparent)',
-                      opacity: !section.visible ? 0.55 : draggedIndex === index ? 0.72 : 1,
-                    }}
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex items-center gap-2">
-                        <span
-                          className="cursor-grab"
-                          style={{ color: 'var(--kt-text-muted)' }}
-                          title="Arraste para reordenar"
-                        >
-                          <GripVertical size={16} strokeWidth={1.75} />
-                        </span>
-                        <h2 className="font-display text-base font-semibold tracking-tight">
-                          {section.title}
-                        </h2>
-                      </div>
-
-                      <div className="flex flex-wrap items-center gap-1.5 text-xs">
-                        {supportsLayoutAndSort && (
-                          <>
-                            <select
-                              aria-label={`Visualização de ${section.title}`}
-                              value={section.layout}
-                              onChange={(e) =>
-                                updateSection(section.id, {
-                                  layout: e.target.value as SectionLayout,
-                                })
-                              }
-                              className="rounded-md border px-2 py-1 outline-none focus:border-[var(--kt-accent)]"
-                              style={{
-                                backgroundColor: 'var(--kt-surface-elevated)',
-                                borderColor: 'var(--kt-border)',
-                                color: 'var(--kt-text)',
-                              }}
-                            >
-                              <option value="grade">Grade</option>
-                              <option value="lista">Lista</option>
-                              <option value="carrossel">Carrossel</option>
-                            </select>
-
-                            <select
-                              aria-label={`Ordenação de ${section.title}`}
-                              value={section.sortBy}
-                              onChange={(e) =>
-                                updateSection(section.id, {
-                                  sortBy: e.target.value as SectionSortBy,
-                                })
-                              }
-                              className="rounded-md border px-2 py-1 outline-none focus:border-[var(--kt-accent)]"
-                              style={{
-                                backgroundColor: 'var(--kt-surface-elevated)',
-                                borderColor: 'var(--kt-border)',
-                                color: 'var(--kt-text)',
-                              }}
-                            >
-                              <option value="recent">Mais recentes</option>
-                              <option value="title">Título (A–Z)</option>
-                              <option value="frequent">Mais lidos</option>
-                              <option value="added">Adicionados</option>
-                              <option value="progress">Progresso</option>
-                            </select>
-
-                            <select
-                              aria-label={`Quantidade de itens de ${section.title}`}
-                              value={section.limit}
-                              onChange={(e) =>
-                                updateSection(section.id, {
-                                  limit: Number(e.target.value),
-                                })
-                              }
-                              className="rounded-md border px-2 py-1 font-mono-tabular outline-none focus:border-[var(--kt-accent)]"
-                              style={{
-                                backgroundColor: 'var(--kt-surface-elevated)',
-                                borderColor: 'var(--kt-border)',
-                                color: 'var(--kt-text)',
-                              }}
-                            >
-                              {[4, 8, 12, 24, 50].map((n) => (
-                                <option key={n} value={n}>
-                                  {n} itens
-                                </option>
-                              ))}
-                            </select>
-                          </>
-                        )}
-
-                        <button
-                          type="button"
-                          onClick={() =>
-                            onUpdateSettings({
-                              ...settings,
-                              homeSections: reorderSections(
-                                settings.homeSections,
-                                index,
-                                index - 1,
-                              ),
-                            })
-                          }
-                          disabled={index === 0}
-                          aria-label={`Mover ${section.title} para cima`}
-                          title="Mover para cima"
-                          className="kt-btn flex h-7 w-7 items-center justify-center rounded-md border disabled:opacity-35"
-                          style={{
-                            borderColor: 'var(--kt-border)',
-                            backgroundColor: 'var(--kt-surface-elevated)',
-                            color: 'var(--kt-text)',
-                          }}
-                        >
-                          <ArrowUp size={13} />
-                        </button>
-
-                        <button
-                          type="button"
-                          onClick={() =>
-                            onUpdateSettings({
-                              ...settings,
-                              homeSections: reorderSections(
-                                settings.homeSections,
-                                index,
-                                index + 1,
-                              ),
-                            })
-                          }
-                          disabled={index === settings.homeSections.length - 1}
-                          aria-label={`Mover ${section.title} para baixo`}
-                          title="Mover para baixo"
-                          className="kt-btn flex h-7 w-7 items-center justify-center rounded-md border disabled:opacity-35"
-                          style={{
-                            borderColor: 'var(--kt-border)',
-                            backgroundColor: 'var(--kt-surface-elevated)',
-                            color: 'var(--kt-text)',
-                          }}
-                        >
-                          <ArrowDown size={13} />
-                        </button>
-
-                        <button
-                          type="button"
-                          onClick={() =>
-                            updateSection(section.id, { visible: !section.visible })
-                          }
-                          aria-label={
-                            section.visible
-                              ? `Ocultar seção ${section.title}`
-                              : `Mostrar seção ${section.title}`
-                          }
-                          title={section.visible ? 'Ocultar seção' : 'Mostrar seção'}
-                          className="kt-btn flex h-7 w-7 items-center justify-center rounded-md border"
-                          style={{
-                            borderColor: 'var(--kt-border)',
-                            backgroundColor: 'var(--kt-surface-elevated)',
-                            color: 'var(--kt-text)',
-                          }}
-                        >
-                          {section.visible ? <Eye size={13} /> : <EyeOff size={13} />}
-                        </button>
-
-                        {section.kind === 'collection' && (
-                          <button
-                            type="button"
-                            onClick={() => removeCustomSection(section.id)}
-                            aria-label={`Remover seção ${section.title}`}
-                            title="Remover seção da biblioteca"
-                            className="kt-btn flex h-7 w-7 items-center justify-center rounded-md border text-red-400"
-                            style={{
-                              borderColor: 'var(--kt-border)',
-                              backgroundColor: 'var(--kt-surface-elevated)',
-                            }}
-                          >
-                            <Trash2 size={13} />
-                          </button>
-                        )}
-                      </div>
-                    </div>
-
-                    {renderSectionContent(section)}
-                  </section>
-                );
-              })}
+                    {normalizedSections.map((section) => {
+                      const visibleNow = isSectionVisibleInMode(
+                        section,
+                        books,
+                        collections,
+                        false,
+                      );
+                      if (!visibleNow) return null;
+                      return (
+                        <section key={section.id} className="space-y-3.5">
+                          <h2 className="font-display text-base font-semibold tracking-tight">
+                            {section.title}
+                          </h2>
+                          {renderSectionContent(section)}
+                        </section>
+                      );
+                    })}
+                  </div>
+                )}
             </div>
-          )}
+          ) : null}
         </main>
       </div>
 
@@ -2597,10 +2311,85 @@ export const LibraryHome: React.FC<LibraryHomeProps> = ({
           onToggleFavorite={onToggleFavorite}
           onTogglePin={onTogglePin}
           onManageBook={onManageBook}
+          onRemoveBook={(b) => setBookPendingRemoval(b)}
           onToggleCollection={(b, colId) => {
             void handleToggleBookCollection(b, colId);
           }}
         />
+      )}
+
+      {bookPendingRemoval && (
+        <div
+          className="kt-backdrop fixed inset-0 z-[75] flex items-center justify-center bg-black/55 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="confirm-remove-book-title"
+          data-testid="confirm-remove-book-modal"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !isRemovingBook) {
+              setBookPendingRemoval(null);
+            }
+          }}
+        >
+          <div
+            className="kt-modal-panel w-full max-w-sm space-y-4 rounded-xl border p-5 shadow-2xl"
+            style={{
+              backgroundColor: 'var(--kt-surface)',
+              borderColor: 'var(--kt-border)',
+              color: 'var(--kt-text)',
+            }}
+          >
+            <div className="space-y-1.5">
+              <h2
+                id="confirm-remove-book-title"
+                className="font-display text-base font-semibold tracking-tight"
+              >
+                Remover da biblioteca?
+              </h2>
+              <p className="text-xs leading-relaxed" style={{ color: 'var(--kt-text-muted)' }}>
+                O livro <strong style={{ color: 'var(--kt-text)' }}>{bookPendingRemoval.title}</strong> e
+                suas anotações salvas neste dispositivo serão removidos.
+              </p>
+            </div>
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={isRemovingBook}
+                onClick={() => setBookPendingRemoval(null)}
+                className="kt-btn rounded-lg border px-3 py-1.5 text-xs font-medium disabled:opacity-50"
+                style={{
+                  borderColor: 'var(--kt-border)',
+                  backgroundColor: 'var(--kt-surface-elevated)',
+                  color: 'var(--kt-text)',
+                }}
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                data-testid="confirm-remove-book-btn"
+                disabled={isRemovingBook}
+                onClick={() => {
+                  const target = bookPendingRemoval;
+                  setIsRemovingBook(true);
+                  void onRemoveBook(target.contentHash)
+                    .then(() => {
+                      if (inspectedBook?.contentHash === target.contentHash) {
+                        setInspectedBook(null);
+                      }
+                      setBookPendingRemoval(null);
+                    })
+                    .finally(() => {
+                      setIsRemovingBook(false);
+                    });
+                }}
+                className="kt-btn rounded-lg bg-red-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-red-500 disabled:opacity-50"
+              >
+                {isRemovingBook ? 'Removendo...' : 'Remover'}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
       {organizerMenuState && (

@@ -24,7 +24,7 @@ Ktava is a minimal PDF reader built for focused study, long-form reading, and ha
 
 Ktava is designed around a **local-first** approach: documents and workspace data are stored on the device rather than requiring a Ktava cloud account.
 
-> Ktava is actively being developed. Features, workflows, and platform support may change as the project evolves.
+> Ktava is actively being developed. Features, workflows, and platform support may change as the project evolves...
 
 ## What it offers
 

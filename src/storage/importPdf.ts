@@ -1,4 +1,8 @@
-import { cleanBookTitleFromFileName, computeFileSha256 } from '../core/hash';
+import {
+  cleanBookTitleFromFileName,
+  computeFileSha256,
+  PDF_INTEGRITY_MISMATCH_MESSAGE,
+} from '../core/hash';
 import {
   destroyPdfDocument,
   generateSmartBookCover,
@@ -6,23 +10,37 @@ import {
 } from '../pdf/pdfEngine';
 import type { BookRecord, NotebookVariant } from '../types/ktava';
 import {
+  patchBook,
+  readPdfForBackupWithStatus,
+  rollbackStoredPdf,
   saveBook,
   storePdfBinaryOrHandle,
-  updateFileHandleForBook,
 } from './db';
 
 export interface ImportInput {
   file: File;
   fileHandle?: FileSystemFileHandle | null;
   notebookVariant?: NotebookVariant;
+  preferLocalCopy?: boolean;
 }
 
 export interface ImportOutcome {
   book: BookRecord;
   alreadyExisted: boolean;
+  relinked: boolean;
 }
 
-export async function tryOpenFilePickerHandles(): Promise<ImportInput[] | null> {
+export interface RelinkBookPdfResult {
+  status: 'relinked' | 'mismatch';
+  book?: BookRecord;
+  expectedHash?: string;
+  actualHash?: string;
+  message?: string;
+}
+
+export async function tryOpenFilePickerHandles(options?: {
+  multiple?: boolean;
+}): Promise<ImportInput[] | null> {
   const picker = (
     window as unknown as {
       showOpenFilePicker?: (opts: {
@@ -41,7 +59,7 @@ export async function tryOpenFilePickerHandles(): Promise<ImportInput[] | null> 
 
   try {
     const handles = await picker({
-      multiple: true,
+      multiple: options?.multiple ?? true,
       types: [
         {
           description: 'Documentos PDF',
@@ -51,8 +69,12 @@ export async function tryOpenFilePickerHandles(): Promise<ImportInput[] | null> 
     });
     const results: ImportInput[] = [];
     for (const handle of handles) {
-      const file = await handle.getFile();
-      results.push({ file, fileHandle: handle });
+      try {
+        const file = await handle.getFile();
+        results.push({ file, fileHandle: handle });
+      } catch {
+        // Ignora handle individual inacessível para não abortar os demais
+      }
     }
     return results;
   } catch (err) {
@@ -87,7 +109,17 @@ export async function extractDroppedPdfInputs(
         handle = null;
       }
     }
-    const file = handle ? await handle.getFile() : item.getAsFile();
+    let file: File | null = null;
+    if (handle) {
+      try {
+        file = await handle.getFile();
+      } catch {
+        handle = null;
+        file = item.getAsFile();
+      }
+    } else {
+      file = item.getAsFile();
+    }
     if (
       file &&
       (file.type === 'application/pdf' ||
@@ -115,23 +147,58 @@ export async function importPdfFile(
   input: ImportInput,
   existingBooks: BookRecord[],
 ): Promise<ImportOutcome> {
-  const { file, fileHandle, notebookVariant } = input;
+  const { file, fileHandle, notebookVariant, preferLocalCopy = false } = input;
   const buffer = await file.arrayBuffer();
-  const contentHash = await computeFileSha256(buffer);
-
-  const existing = existingBooks.find((b) => b.contentHash === contentHash);
-  if (existing) {
-    if (fileHandle) {
-      await updateFileHandleForBook(contentHash, fileHandle);
-    }
-    return { book: existing, alreadyExisted: true };
-  }
 
   if (buffer.byteLength === 0) {
     throw new Error('O arquivo PDF selecionado está vazio (0 bytes).');
   }
 
+  const contentHash = await computeFileSha256(buffer);
+  const existing = existingBooks.find((b) => b.contentHash === contentHash);
+
+  if (existing) {
+    let relinked = false;
+    let updatedBook = existing;
+
+    // Se o livro já existe, reconecta handle ou restaura cópia interna ausente/corrompida
+    const effectiveHandle = preferLocalCopy ? null : fileHandle;
+    const status = await readPdfForBackupWithStatus(existing);
+    const needsRepair = status.reason !== 'ok';
+
+    const shouldRelinkHandle = Boolean(
+      effectiveHandle && existing.storageMode === 'fs-handle',
+    );
+    if (shouldRelinkHandle || needsRepair) {
+      const nextMode = await storePdfBinaryOrHandle({
+        contentHash,
+        buffer,
+        fileHandle: effectiveHandle,
+      });
+      const patched = await patchBook(contentHash, (curr) => ({
+        ...curr,
+        storageMode: nextMode,
+        fileName: file.name,
+        fileSize: buffer.byteLength,
+      }));
+      if (patched) {
+        updatedBook = patched;
+      } else {
+        updatedBook = {
+          ...existing,
+          storageMode: nextMode,
+          fileName: file.name,
+          fileSize: buffer.byteLength,
+        };
+      }
+      relinked = true;
+    }
+
+    return { book: updatedBook, alreadyExisted: true, relinked };
+  }
+
   const pdf = await openPdfDocument(buffer.slice(0));
+  let storedMode: BookRecord['storageMode'] | null = null;
   try {
     const pageCount = pdf.numPages;
     let title = cleanBookTitleFromFileName(file.name);
@@ -159,10 +226,10 @@ export async function importPdfFile(
     }
 
     const { coverDataUrl, coverPage } = await generateSmartBookCover(pdf);
-    const storageMode = await storePdfBinaryOrHandle({
+    storedMode = await storePdfBinaryOrHandle({
       contentHash,
       buffer,
-      fileHandle,
+      fileHandle: preferLocalCopy ? null : fileHandle,
     });
 
     const book: BookRecord = {
@@ -170,7 +237,7 @@ export async function importPdfFile(
       title: title || 'Documento sem título',
       ...(author ? { author } : {}),
       fileName: file.name,
-      fileSize: file.size,
+      fileSize: buffer.byteLength,
       pageCount,
       coverDataUrl,
       coverPage,
@@ -181,7 +248,7 @@ export async function importPdfFile(
       addedAt: Date.now(),
       lastReadAt: null,
       openCount: 0,
-      storageMode,
+      storageMode: storedMode,
       readingState: {
         currentPage: 1,
         scrollTopRatio: 0,
@@ -192,8 +259,64 @@ export async function importPdfFile(
       },
     };
 
-    await saveBook(book);
-    return { book, alreadyExisted: false };
+    try {
+      await saveBook(book);
+    } catch (saveErr) {
+      await rollbackStoredPdf(contentHash, storedMode);
+      throw saveErr;
+    }
+
+    return { book, alreadyExisted: false, relinked: false };
+  } finally {
+    await destroyPdfDocument(pdf);
+  }
+}
+
+/**
+ * Reconecta o arquivo PDF de um livro existente validando o SHA-256 para
+ * preservar a associação exata das anotações, ligações e assets.
+ */
+export async function relinkBookPdf(
+  book: BookRecord,
+  input: ImportInput,
+): Promise<RelinkBookPdfResult> {
+  const { file, fileHandle, preferLocalCopy = false } = input;
+  const buffer = await file.arrayBuffer();
+
+  if (buffer.byteLength === 0) {
+    throw new Error('O arquivo PDF selecionado está vazio (0 bytes).');
+  }
+
+  const actualHash = await computeFileSha256(buffer);
+  if (actualHash.toLowerCase() !== book.contentHash.toLowerCase()) {
+    return {
+      status: 'mismatch',
+      expectedHash: book.contentHash,
+      actualHash,
+      message: PDF_INTEGRITY_MISMATCH_MESSAGE,
+    };
+  }
+
+  const pdf = await openPdfDocument(buffer.slice(0));
+  try {
+    const nextMode = await storePdfBinaryOrHandle({
+      contentHash: book.contentHash,
+      buffer,
+      fileHandle: preferLocalCopy ? null : fileHandle,
+    });
+    const patched = await patchBook(book.contentHash, (curr) => ({
+      ...curr,
+      storageMode: nextMode,
+      fileName: file.name,
+      fileSize: buffer.byteLength,
+    }));
+    const updated: BookRecord = patched ?? {
+      ...book,
+      storageMode: nextMode,
+      fileName: file.name,
+      fileSize: buffer.byteLength,
+    };
+    return { status: 'relinked', book: updated };
   } finally {
     await destroyPdfDocument(pdf);
   }

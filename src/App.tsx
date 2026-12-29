@@ -15,6 +15,11 @@ import {
   recordDiagnostic,
   updateSessionHeartbeat,
 } from './core/diagnostics';
+import {
+  findDuplicateCollection,
+  formatBatchImportSummary,
+  type ImportItemResult,
+} from './core/docManagement';
 import { createDefaultAppSettings } from './core/homeSections';
 import {
   cloneReadingState,
@@ -44,7 +49,6 @@ import {
   patchBook,
   removeBookFromLibrary,
   renameCollection,
-  saveBook,
   saveCollection,
   saveSettings,
   updateCollection,
@@ -90,7 +94,16 @@ export default function App() {
   const [exportingBook, setExportingBook] = useState<BookRecord | null>(null);
   const [effectiveTheme, setEffectiveTheme] = useState<AppTheme>('escuro');
   const [isImporting, setIsImporting] = useState(false);
-  const [importError, setImportError] = useState<string | null>(null);
+  const [importProgress, setImportProgress] = useState<{
+    current: number;
+    total: number;
+    fileName: string;
+  } | null>(null);
+  const [importNotice, setImportNotice] = useState<{
+    tone: 'error' | 'info';
+    message: string;
+    details?: string[];
+  } | null>(null);
   const [isDraggingFile, setIsDraggingFile] = useState(false);
 
   const { isInstallable, install } = usePWAInstall();
@@ -98,11 +111,18 @@ export default function App() {
 
   const sessionRef = useRef(session);
   sessionRef.current = session;
+  const booksRef = useRef(books);
+  booksRef.current = books;
+  const collectionsRef = useRef(collections);
+  collectionsRef.current = collections;
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
   const sessionSaveTimerRef = useRef<number | null>(null);
   const bookSyncTimersRef = useRef<Map<string, number>>(new Map());
   const pendingImportVariantRef = useRef<NotebookVariant | null>(null);
   const activeReaderFlushRef = useRef<(() => Promise<void>) | null>(null);
   const [restoreEpoch, setRestoreEpoch] = useState(0);
+  const [pdfReloadEpoch, setPdfReloadEpoch] = useState(0);
 
   // Carrega biblioteca, coleções, configurações e sessão persistida do IndexedDB/localStorage
   useEffect(() => {
@@ -262,42 +282,103 @@ export default function App() {
     ) => {
       if (inputs.length === 0) return;
       setIsImporting(true);
-      setImportError(null);
+      setImportNotice(null);
+      const itemResults: ImportItemResult[] = [];
+      let currentBooks = [...booksRef.current];
+      let firstImported: BookRecord | null = null;
+      let anyRelinked = false;
+
       try {
-        let currentBooks = [...books];
-        let firstImported: BookRecord | null = null;
-        for (const item of inputs) {
-          const variant = item.notebookVariant ?? defaultVariant ?? undefined;
-          const outcome = await importPdfFile(
-            variant ? { ...item, notebookVariant: variant } : item,
-            currentBooks,
-          );
-          if (outcome.alreadyExisted) {
-            currentBooks = currentBooks.map((b) =>
-              b.contentHash === outcome.book.contentHash ? outcome.book : b,
+        for (let i = 0; i < inputs.length; i++) {
+          const item = inputs[i];
+          setImportProgress({
+            current: i + 1,
+            total: inputs.length,
+            fileName: item.file.name,
+          });
+          try {
+            const variant = item.notebookVariant ?? defaultVariant ?? undefined;
+            const outcome = await importPdfFile(
+              variant ? { ...item, notebookVariant: variant } : item,
+              currentBooks,
             );
-          } else {
-            currentBooks = [outcome.book, ...currentBooks];
-          }
-          if (!firstImported) {
-            firstImported = outcome.book;
+            if (outcome.alreadyExisted) {
+              currentBooks = currentBooks.map((b) =>
+                b.contentHash === outcome.book.contentHash ? outcome.book : b,
+              );
+              if (outcome.relinked) {
+                anyRelinked = true;
+                getTabSyncChannel().post({
+                  type: 'book-updated',
+                  contentHash: outcome.book.contentHash,
+                });
+                itemResults.push({
+                  fileName: item.file.name,
+                  status: 'relinked',
+                  title: outcome.book.title,
+                });
+              } else {
+                itemResults.push({
+                  fileName: item.file.name,
+                  status: 'duplicate',
+                  title: outcome.book.title,
+                });
+              }
+            } else {
+              currentBooks = [outcome.book, ...currentBooks];
+              getTabSyncChannel().post({
+                type: 'book-updated',
+                contentHash: outcome.book.contentHash,
+              });
+              itemResults.push({
+                fileName: item.file.name,
+                status: 'imported',
+                title: outcome.book.title,
+              });
+            }
+            if (!firstImported) {
+              firstImported = outcome.book;
+            }
+            // Persiste incrementalmente na UI para que arquivos já concluídos nunca sejam perdidos
+            booksRef.current = currentBooks;
+            setBooks(currentBooks);
+          } catch (err) {
+            itemResults.push({
+              fileName: item.file.name,
+              status: 'failed',
+              error:
+                err instanceof Error ? err.message : 'Arquivo inválido ou ilegível.',
+            });
           }
         }
-        setBooks(currentBooks);
+
+        if (anyRelinked) {
+          setPdfReloadEpoch((n) => n + 1);
+        }
+
+        const summary = formatBatchImportSummary(itemResults);
+        if (summary && (summary.hasErrors || summary.duplicateCount > 0 || summary.relinkedCount > 0)) {
+          setImportNotice({
+            tone: summary.hasErrors ? 'error' : 'info',
+            message: summary.message,
+            details:
+              summary.failedDetails.length > 1 ||
+              (summary.failedDetails.length === 1 &&
+                summary.importedCount + summary.relinkedCount + summary.duplicateCount > 0)
+                ? summary.failedDetails
+                : undefined,
+          });
+        }
+
         if (openFirstImported && firstImported && inputs.length === 1) {
           setSession((prev) => openBookInStudy(prev, firstImported!));
         }
-      } catch (err) {
-        setImportError(
-          err instanceof Error
-            ? `Falha ao importar PDF: ${err.message}`
-            : 'Falha ao importar o arquivo PDF.',
-        );
       } finally {
+        setImportProgress(null);
         setIsImporting(false);
       }
     },
-    [books],
+    [],
   );
 
   const handleImportFileList = useCallback(
@@ -317,7 +398,10 @@ export default function App() {
           ...(preferredVariant ? { notebookVariant: preferredVariant } : {}),
         }));
       if (pdfs.length === 0) {
-        setImportError('Selecione apenas arquivos no formato PDF.');
+        setImportNotice({
+          tone: 'error',
+          message: 'Selecione apenas arquivos no formato PDF.',
+        });
         return;
       }
       void processImports(pdfs, false, preferredVariant);
@@ -582,11 +666,37 @@ export default function App() {
     [handlePatchBook],
   );
 
-  const handleSaveBook = useCallback(async (updated: BookRecord) => {
+  const handleSaveBook = useCallback(
+    async (updated: BookRecord) => {
+      const patched = await patchBook(updated.contentHash, (curr) => ({
+        ...curr,
+        title: updated.title,
+        author: updated.author,
+        collectionIds: updated.collectionIds,
+        coverDataUrl: updated.coverDataUrl,
+        coverPage: updated.coverPage,
+        notebookVariant: updated.notebookVariant,
+        pageNumberRules: updated.pageNumberRules,
+        isFavorite: updated.isFavorite,
+        isPinned: updated.isPinned,
+      }));
+      if (!patched) return;
+      setBooks((prev) =>
+        prev.map((b) => (b.contentHash === patched.contentHash ? patched : b)),
+      );
+      getTabSyncChannel().post({
+        type: 'book-updated',
+        contentHash: patched.contentHash,
+      });
+    },
+    [],
+  );
+
+  const handleBookRelinked = useCallback((updated: BookRecord) => {
     setBooks((prev) =>
       prev.map((b) => (b.contentHash === updated.contentHash ? updated : b)),
     );
-    await saveBook(updated);
+    setPdfReloadEpoch((n) => n + 1);
     getTabSyncChannel().post({
       type: 'book-updated',
       contentHash: updated.contentHash,
@@ -594,6 +704,11 @@ export default function App() {
   }, []);
 
   const handleRemoveBook = useCallback(async (contentHash: string) => {
+    const pendingTimer = bookSyncTimersRef.current.get(contentHash);
+    if (pendingTimer !== undefined) {
+      window.clearTimeout(pendingTimer);
+      bookSyncTimersRef.current.delete(contentHash);
+    }
     await removeBookFromLibrary(contentHash);
     setBooks((prev) => prev.filter((b) => b.contentHash !== contentHash));
     setSession((prev) => closeTabsForRemovedBook(prev, contentHash));
@@ -607,13 +722,17 @@ export default function App() {
         Pick<CollectionRecord, 'kind' | 'palette' | 'texture' | 'labelCode'>
       >,
     ) => {
-      const slug = name
-        .trim()
+      const trimmed = name.trim();
+      const duplicate = findDuplicateCollection(collectionsRef.current, trimmed);
+      if (duplicate) {
+        return duplicate;
+      }
+      const slug = trimmed
         .toLocaleLowerCase('pt-BR')
         .replace(/[^a-z0-9]+/gi, '-');
       const col: CollectionRecord = {
         id: `${slug || 'col'}-${Date.now().toString(36)}`,
-        name: name.trim(),
+        name: trimmed,
         createdAt: Date.now(),
         kind: options?.kind ?? 'pasta',
         palette: options?.palette ?? 'kraft',
@@ -621,9 +740,10 @@ export default function App() {
         labelCode: options?.labelCode?.trim() || undefined,
       };
       await saveCollection(col);
-      setCollections((prev) =>
-        [...prev, col].sort((a, b) => a.name.localeCompare(b.name, 'pt-BR')),
-      );
+      setCollections((prev) => {
+        if (prev.some((c) => c.id === col.id)) return prev;
+        return [...prev, col].sort((a, b) => a.name.localeCompare(b.name, 'pt-BR'));
+      });
       return col;
     },
     [],
@@ -636,6 +756,16 @@ export default function App() {
         Pick<CollectionRecord, 'name' | 'kind' | 'palette' | 'texture' | 'labelCode'>
       >,
     ) => {
+      if (patch.name !== undefined) {
+        const duplicate = findDuplicateCollection(
+          collectionsRef.current,
+          patch.name,
+          collectionId,
+        );
+        if (duplicate) {
+          return null;
+        }
+      }
       const updated = await updateCollection(collectionId, patch);
       if (!updated) return null;
       setCollections((prev) =>
@@ -643,24 +773,31 @@ export default function App() {
           .map((c) => (c.id === collectionId ? updated : c))
           .sort((a, b) => a.name.localeCompare(b.name, 'pt-BR')),
       );
+      const currSettings = settingsRef.current;
       if (
         patch.name &&
-        settings.homeSections.some((s) => s.collectionId === collectionId)
+        currSettings.homeSections.some((s) => s.collectionId === collectionId)
       ) {
         handleUpdateSettings({
-          ...settings,
-          homeSections: settings.homeSections.map((s) =>
+          ...currSettings,
+          homeSections: currSettings.homeSections.map((s) =>
             s.collectionId === collectionId ? { ...s, title: updated.name } : s,
           ),
         });
       }
       return updated;
     },
-    [settings, handleUpdateSettings],
+    [handleUpdateSettings],
   );
 
   const handleRenameCollection = useCallback(
     async (collectionId: string, newName: string) => {
+      const duplicate = findDuplicateCollection(
+        collectionsRef.current,
+        newName,
+        collectionId,
+      );
+      if (duplicate) return;
       const updated = await renameCollection(collectionId, newName);
       if (!updated) return;
       setCollections((prev) =>
@@ -668,16 +805,17 @@ export default function App() {
           .map((c) => (c.id === collectionId ? updated : c))
           .sort((a, b) => a.name.localeCompare(b.name, 'pt-BR')),
       );
-      if (settings.homeSections.some((s) => s.collectionId === collectionId)) {
+      const currSettings = settingsRef.current;
+      if (currSettings.homeSections.some((s) => s.collectionId === collectionId)) {
         handleUpdateSettings({
-          ...settings,
-          homeSections: settings.homeSections.map((s) =>
+          ...currSettings,
+          homeSections: currSettings.homeSections.map((s) =>
             s.collectionId === collectionId ? { ...s, title: updated.name } : s,
           ),
         });
       }
     },
-    [settings, handleUpdateSettings],
+    [handleUpdateSettings],
   );
 
   const handleDeleteCollection = useCallback(
@@ -690,16 +828,28 @@ export default function App() {
           collectionIds: b.collectionIds.filter((id) => id !== collectionId),
         })),
       );
-      if (settings.homeSections.some((s) => s.collectionId === collectionId)) {
+      const currSettings = settingsRef.current;
+      const hasSection = currSettings.homeSections.some(
+        (s) => s.collectionId === collectionId,
+      );
+      const hasCustomOrder = Boolean(
+        currSettings.collectionBookOrders?.[collectionId],
+      );
+      if (hasSection || hasCustomOrder) {
+        const nextOrders = { ...(currSettings.collectionBookOrders ?? {}) };
+        delete nextOrders[collectionId];
         handleUpdateSettings({
-          ...settings,
-          homeSections: settings.homeSections.filter(
-            (s) => s.collectionId !== collectionId,
-          ),
+          ...currSettings,
+          homeSections: hasSection
+            ? currSettings.homeSections.filter(
+                (s) => s.collectionId !== collectionId,
+              )
+            : currSettings.homeSections,
+          collectionBookOrders: nextOrders,
         });
       }
     },
-    [settings, handleUpdateSettings],
+    [handleUpdateSettings],
   );
 
   const handleUpdateTabReadingState = useCallback(
@@ -864,6 +1014,8 @@ export default function App() {
             onOpenSettings={() => setIsSettingsOpen(true)}
             onOpenPenTest={() => setIsPenTestOpen(true)}
             onReimportRequest={() => void handleOpenNativePicker()}
+            pdfReloadEpoch={pdfReloadEpoch}
+            onManageBook={(b) => setEditingBook(b)}
             onRegisterFlushHandler={(fn) => {
               activeReaderFlushRef.current = fn;
             }}
@@ -875,7 +1027,10 @@ export default function App() {
           collections={collections}
           settings={settings}
           isImporting={isImporting}
-          importError={importError}
+          importProgress={importProgress}
+          importError={importNotice?.tone === 'error' ? importNotice.message : null}
+          importNotice={importNotice}
+          onDismissImportNotice={() => setImportNotice(null)}
           isInstallable={isInstallable}
           onInstallApp={install}
           onImportFiles={handleImportFileList}
@@ -892,13 +1047,14 @@ export default function App() {
           onRenameCollection={handleRenameCollection}
           onDeleteCollection={handleDeleteCollection}
           onSaveBook={handleSaveBook}
+          onRemoveBook={handleRemoveBook}
         />
       )}
 
       {/* Aviso discreto de sessão restaurada após recarregamento inesperado */}
       {recoveryNotice && (
         <div
-          className="fixed bottom-4 right-4 z-50 flex max-w-md items-center gap-2.5 rounded-xl border px-3.5 py-2.5 text-xs shadow-lg"
+          className="kt-toast-in fixed bottom-4 right-4 z-50 flex max-w-md items-center gap-2.5 rounded-xl border px-3.5 py-2.5 text-xs shadow-lg"
           style={{
             backgroundColor: 'var(--kt-surface)',
             borderColor: 'var(--kt-accent)',
@@ -937,12 +1093,12 @@ export default function App() {
       {/* Overlay de arrastar e soltar PDF */}
       {isDraggingFile && (
         <div
-          className="pointer-events-none fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-6 backdrop-blur-xs"
+          className="kt-backdrop pointer-events-none fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-6 backdrop-blur-xs"
           role="status"
           aria-live="polite"
         >
           <div
-            className="rounded-2xl border-2 border-dashed px-10 py-8 text-center"
+            className="kt-modal-panel rounded-2xl border-2 border-dashed px-10 py-8 text-center"
             style={{
               backgroundColor: 'var(--kt-surface)',
               borderColor: 'var(--kt-accent)',
@@ -962,7 +1118,7 @@ export default function App() {
       {/* Indicador discreto de modo offline */}
       {!isOnline && (
         <div
-          className="fixed bottom-4 left-4 z-40 flex items-center gap-2 rounded-lg border px-3 py-1.5 text-xs shadow-md"
+          className="kt-toast-in fixed bottom-4 left-4 z-40 flex items-center gap-2 rounded-lg border px-3 py-1.5 text-xs shadow-md"
           style={{
             backgroundColor: 'var(--kt-surface)',
             borderColor: 'var(--kt-border)',
@@ -1025,11 +1181,13 @@ export default function App() {
 
       {editingBook && (
         <BookSettingsModal
-          book={editingBook}
+          key={editingBook.contentHash}
+          book={booksByHash[editingBook.contentHash] ?? editingBook}
           collections={collections}
           onClose={() => setEditingBook(null)}
           onSaveBook={handleSaveBook}
           onPatchBook={handlePatchBook}
+          onBookRelinked={handleBookRelinked}
           onCreateCollection={handleCreateCollection}
           onRemoveBook={handleRemoveBook}
           onExportBook={(b) => setExportingBook(b)}

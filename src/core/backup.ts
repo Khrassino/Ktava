@@ -8,6 +8,10 @@ import {
   createDefaultPenAndMarginSettings,
 } from './homeSections';
 import {
+  normalizeToolbarItems,
+  sanitizeAppSettingsCore,
+} from './themes';
+import {
   PDF_CRYPTO_UNAVAILABLE_MESSAGE,
   PDF_MISSING_MESSAGE,
   PDF_PERMISSION_REQUIRED_MESSAGE,
@@ -1346,19 +1350,12 @@ export function mergeRestoredAppSettings(
   const defaults = createDefaultAppSettings();
   const penDefaults = createDefaultPenAndMarginSettings();
 
-  const savedToolbar =
-    Array.isArray(backupSettings.toolbarItems) && backupSettings.toolbarItems.length > 0
-      ? backupSettings.toolbarItems
-      : defaults.toolbarItems;
-  const toolbarWithAnnotate = savedToolbar.includes('annotate')
-    ? savedToolbar
-    : [
-        ...savedToolbar.filter((i) => i !== 'fullscreen'),
-        'annotate' as const,
-        ...(savedToolbar.includes('fullscreen') ? ['fullscreen' as const] : []),
-      ];
+  const toolbarItems = normalizeToolbarItems(
+    backupSettings.toolbarItems,
+    defaults.toolbarItems,
+  );
 
-  return {
+  const merged: AppSettings = {
     ...defaults,
     ...backupSettings,
     pageAppearance: {
@@ -1386,11 +1383,25 @@ export function mergeRestoredAppSettings(
           ? backupSettings.penAndMargin.penPresets
           : penDefaults.penPresets,
     },
+    showHomeSections:
+      typeof backupSettings.showHomeSections === 'boolean'
+        ? backupSettings.showHomeSections
+        : undefined,
     homeSections:
       Array.isArray(backupSettings.homeSections) && backupSettings.homeSections.length > 0
         ? backupSettings.homeSections
         : defaults.homeSections,
-    toolbarItems: toolbarWithAnnotate,
+    sidebarAutoCollapse:
+      typeof backupSettings.sidebarAutoCollapse === 'boolean'
+        ? backupSettings.sidebarAutoCollapse
+        : (localSettings?.sidebarAutoCollapse ?? defaults.sidebarAutoCollapse),
+    cornerStyle:
+      backupSettings.cornerStyle === 'arredondado' ||
+      backupSettings.cornerStyle === 'leve' ||
+      backupSettings.cornerStyle === 'reto'
+        ? backupSettings.cornerStyle
+        : (localSettings?.cornerStyle ?? defaults.cornerStyle),
+    toolbarItems,
     splitScreen: {
       enabled: Boolean(backupSettings.splitScreen?.enabled),
       secondaryBookHash: backupSettings.splitScreen?.secondaryBookHash ?? null,
@@ -1406,6 +1417,8 @@ export function mergeRestoredAppSettings(
     lastBackupSaveMethod: localSettings?.lastBackupSaveMethod ?? null,
     backupReminderDismissedAt: localSettings?.backupReminderDismissedAt ?? null,
   };
+
+  return sanitizeAppSettingsCore(merged, defaults);
 }
 
 export function buildRestoreExecutionPlan(params: {

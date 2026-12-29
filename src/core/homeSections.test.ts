@@ -1,11 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  areSectionsCustomized,
   createCollectionSection,
   createDefaultAppSettings,
   getBookProgressPercent,
   getBooksForSection,
+  hasSectionLayoutControls,
   isSectionVisibleInMode,
+  isShowHomeSectionsActive,
+  normalizeHomeSections,
   reorderSections,
 } from './homeSections';
 import type { BookRecord, CollectionRecord } from '../types/ktava';
@@ -97,3 +101,64 @@ test('getBookProgressPercent calculates clamped percentage and 0% when unopened'
   });
   assert.equal(getBookProgressPercent(book), 50);
 });
+
+test('areSectionsCustomized detects title, collectionId, visibility, and order changes', () => {
+  const defaults = createDefaultAppSettings().homeSections;
+  assert.equal(areSectionsCustomized(defaults), false);
+
+  const renamed = defaults.map((s, idx) =>
+    idx === 0 ? { ...s, title: 'Em andamento' } : s,
+  );
+  assert.equal(areSectionsCustomized(renamed), true);
+
+  const reordered = reorderSections(defaults, 0, 1);
+  assert.equal(areSectionsCustomized(reordered), true);
+});
+
+test('isShowHomeSectionsActive honors explicit boolean and falls back for legacy settings', () => {
+  const defaults = createDefaultAppSettings();
+  assert.equal(isShowHomeSectionsActive(defaults), false);
+  assert.equal(
+    isShowHomeSectionsActive({
+      showHomeSections: true,
+      homeSections: defaults.homeSections,
+    }),
+    true,
+  );
+  assert.equal(
+    isShowHomeSectionsActive({
+      showHomeSections: undefined,
+      homeSections: defaults.homeSections,
+    }),
+    false,
+  );
+  assert.equal(
+    isShowHomeSectionsActive({
+      showHomeSections: undefined,
+      homeSections: reorderSections(defaults.homeSections, 0, 2),
+    }),
+    true,
+  );
+});
+
+test('normalizeHomeSections removes orphans, deduplicates collections, syncs titles, and clamps limits', () => {
+  const col: CollectionRecord = { id: 'teologia', name: 'Teologia Atual', createdAt: 1 };
+  const orphan = createCollectionSection({ id: 'apagada', name: 'Antiga', createdAt: 2 });
+  const valid = { ...createCollectionSection(col), title: 'Nome Velho', limit: 999 };
+  const dup = { ...createCollectionSection(col), id: 'sec-col-dup' };
+  const base = createDefaultAppSettings().homeSections[0];
+
+  const normalized = normalizeHomeSections(
+    [{ ...base, limit: 10 }, valid, dup, orphan],
+    [col],
+  );
+  assert.equal(normalized.length, 2);
+  assert.equal(normalized[0].limit, 1);
+  assert.equal(normalized[1].title, 'Teologia Atual');
+  assert.equal(normalized[1].limit, 50);
+
+  assert.equal(hasSectionLayoutControls('continue_reading'), false);
+  assert.equal(hasSectionLayoutControls('collections_overview'), false);
+  assert.equal(hasSectionLayoutControls('favorites'), true);
+});
+

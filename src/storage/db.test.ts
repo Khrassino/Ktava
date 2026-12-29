@@ -862,3 +862,111 @@ test('db (Etapa 7): loadAnnotationStatsSummary via cursor equivale a buildBookAn
     harness.restore();
   }
 });
+
+test('db (doc mgmt): rollbackStoredPdf remove blob IDB e fileHandle recém-gravados', async () => {
+  const harness = createIsolatedIdbHarness();
+  harness.install();
+  try {
+    const db = await harness.loadFreshDbModule();
+    const { computeFileSha256 } = await import('../core/hash.ts');
+    const bytes = new TextEncoder().encode('%PDF-1.4\nrollback-test\n%%EOF');
+    const buffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+    const hash = await computeFileSha256(buffer);
+
+    const idbMode = await db.storePdfBinaryOrHandle({
+      contentHash: hash,
+      buffer,
+    });
+    assert.equal(idbMode, 'idb');
+    assert.equal((await db.getExistingPdfHashes()).has(hash), true);
+
+    await db.rollbackStoredPdf(hash, 'idb');
+    assert.equal((await db.getExistingPdfHashes()).has(hash), false);
+
+    const fakeHandle = {
+      kind: 'file',
+      name: 'livro.pdf',
+    } as unknown as FileSystemFileHandle;
+    const handleMode = await db.storePdfBinaryOrHandle({
+      contentHash: hash,
+      buffer,
+      fileHandle: fakeHandle,
+    });
+    assert.equal(handleMode, 'fs-handle');
+    await db.rollbackStoredPdf(hash, 'fs-handle');
+
+    const loadRes = await db.loadPdfBuffer({
+      contentHash: hash,
+      title: 'Teste',
+      fileName: 'livro.pdf',
+      fileSize: bytes.byteLength,
+      pageCount: 1,
+      coverDataUrl: null,
+      coverPage: 1,
+      isFavorite: false,
+      isPinned: false,
+      collectionIds: [],
+      addedAt: 1,
+      lastReadAt: null,
+      openCount: 0,
+      storageMode: 'fs-handle',
+      readingState: {
+        currentPage: 1,
+        scrollTopRatio: 0,
+        zoom: 1,
+        zoomMode: 'fit-width',
+        rotation: 0,
+        viewMode: 'continuous',
+      },
+    });
+    assert.equal(loadRes.buffer, null);
+    assert.equal(loadRes.failureReason, 'missing');
+  } finally {
+    harness.restore();
+  }
+});
+
+test('db (doc mgmt): deleteCollection remove vínculo dos livros mantendo demais coleções', async () => {
+  const harness = createIsolatedIdbHarness();
+  harness.install();
+  try {
+    const db = await harness.loadFreshDbModule();
+    await db.saveCollection({ id: 'col-1', name: 'Teologia', createdAt: 1 });
+    await db.saveCollection({ id: 'col-2', name: 'História', createdAt: 2 });
+    await db.saveBook({
+      contentHash: 'book-cols',
+      title: 'Livro Teste',
+      fileName: 'teste.pdf',
+      fileSize: 100,
+      pageCount: 3,
+      coverDataUrl: null,
+      coverPage: 1,
+      isFavorite: false,
+      isPinned: false,
+      collectionIds: ['col-1', 'col-2'],
+      addedAt: 1,
+      lastReadAt: null,
+      openCount: 0,
+      storageMode: 'idb',
+      readingState: {
+        currentPage: 1,
+        scrollTopRatio: 0,
+        zoom: 1,
+        zoomMode: 'fit-width',
+        rotation: 0,
+        viewMode: 'continuous',
+      },
+    });
+
+    await db.deleteCollection('col-1');
+    const cols = await db.loadCollections();
+    assert.deepEqual(
+      cols.map((c) => c.id),
+      ['col-2'],
+    );
+    const updatedBook = await db.loadBook('book-cols');
+    assert.deepEqual(updatedBook?.collectionIds, ['col-2']);
+  } finally {
+    harness.restore();
+  }
+});

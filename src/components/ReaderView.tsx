@@ -16,6 +16,8 @@ import {
   Link2,
   Maximize2,
   Minimize2,
+  PanelTopClose,
+  PanelTopOpen,
   PenTool,
   RotateCw,
   Search,
@@ -115,6 +117,8 @@ interface ReaderViewProps {
   onOpenSettings: () => void;
   onOpenPenTest: () => void;
   onReimportRequest: () => void;
+  pdfReloadEpoch?: number;
+  onManageBook?: (book: BookRecord) => void;
   onRegisterFlushHandler?: (handler: (() => Promise<void>) | null) => void;
 }
 
@@ -154,6 +158,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   onOpenSettings,
   onOpenPenTest,
   onReimportRequest,
+  pdfReloadEpoch = 0,
+  onManageBook,
   onRegisterFlushHandler,
 }) => {
   const studyTab = useMemo(
@@ -210,6 +216,93 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const [pageJumpPref, setPageJumpPref] = useState<'printed' | 'pdf'>('printed');
   const [isToolbarOverlayOpen, setIsToolbarOverlayOpen] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [isMinimalReadingMode, setIsMinimalReadingMode] = useState(false);
+  const minimalBtnOriginXRef = useRef<number | null>(null);
+  const minimalExitTagRef = useRef<HTMLButtonElement | null>(null);
+
+  const toggleMinimalReadingMode = useCallback(
+    (sourceEl?: HTMLElement | null) => {
+      if (!isMinimalReadingMode && sourceEl) {
+        const rect = sourceEl.getBoundingClientRect();
+        minimalBtnOriginXRef.current = Math.max(
+          16,
+          Math.min(rect.left, window.innerWidth - 48),
+        );
+      }
+      setIsMinimalReadingMode((prev) => {
+        const next = !prev;
+        if (next) {
+          setShowAppearancePopover(false);
+          setShowSplitPicker(false);
+          setIsToolbarOverlayOpen(false);
+        }
+        return next;
+      });
+    },
+    [isMinimalReadingMode],
+  );
+
+  useEffect(() => {
+    if (!isMinimalReadingMode) return;
+    const tag = minimalExitTagRef.current;
+    if (!tag) return;
+
+    const prefersReduced =
+      typeof window !== 'undefined' &&
+      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    const intensity = settings.animationIntensity;
+    if (intensity === 'desativada' || prefersReduced || typeof tag.animate !== 'function') {
+      return;
+    }
+
+    const startX =
+      minimalBtnOriginXRef.current ??
+      Math.max(120, Math.round(window.innerWidth * 0.68));
+    const isReduced = intensity === 'reduzida';
+    const anim = tag.animate(
+      [
+        {
+          transform: `translate3d(${startX}px, -100%, 0)`,
+          borderRadius: '0 0 12px 12px',
+          opacity: 0.9,
+          offset: 0,
+        },
+        {
+          transform: `translate3d(${startX}px, 0px, 0)`,
+          borderRadius: '0 0 12px 12px',
+          opacity: 1,
+          offset: 0.24,
+          easing: 'cubic-bezier(0.18, 0.95, 0.3, 1)',
+        },
+        {
+          transform: 'translate3d(0px, 0px, 0)',
+          borderRadius: '0 0 14px 0',
+          opacity: 1,
+          offset: 1,
+        },
+      ],
+      {
+        duration: isReduced ? 340 : 680,
+        easing: 'cubic-bezier(0.22, 1, 0.36, 1)',
+        fill: 'both',
+      },
+    );
+
+    return () => {
+      anim.cancel();
+    };
+  }, [isMinimalReadingMode, settings.animationIntensity]);
+
+  useEffect(() => {
+    if (!isMinimalReadingMode) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !showPageRulesModal && !showExportModal) {
+        setIsMinimalReadingMode(false);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isMinimalReadingMode, showPageRulesModal, showExportModal]);
 
   const [leftPaneState, setLeftPaneState] = useState<PaneToolbarState | null>(
     null,
@@ -1299,12 +1392,37 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   return (
     <div
       ref={rootRef}
-      className="flex h-screen flex-col overflow-hidden"
+      className="kt-reader-shell flex h-screen flex-col overflow-hidden"
       style={{ backgroundColor: 'var(--kt-bg)', color: 'var(--kt-text)' }}
     >
+      {isMinimalReadingMode && (
+        <button
+          ref={minimalExitTagRef}
+          type="button"
+          data-testid="exit-minimal-reading-btn"
+          onClick={() => toggleMinimalReadingMode()}
+          aria-label="Exibir ferramentas"
+          title="Exibir ferramentas (Esc)"
+          className="group fixed top-0 left-0 z-50 flex h-10 min-w-[40px] items-center justify-center rounded-br-[14px] border border-t-0 border-l-0 px-3 text-xs font-semibold whitespace-nowrap shadow-md kt-transition hover:pr-4 hover:brightness-105 focus-visible:pr-4 focus-visible:outline-2 focus-visible:outline-[var(--kt-accent)] focus-visible:outline-offset-2 cursor-pointer"
+          style={{
+            backgroundColor: 'var(--kt-accent)',
+            borderColor: 'color-mix(in srgb, var(--kt-accent-contrast) 18%, var(--kt-accent))',
+            color: 'var(--kt-accent-contrast)',
+            boxShadow: '0 6px 18px -6px var(--kt-accent-ring), 0 2px 6px rgba(0, 0, 0, 0.28)',
+            willChange: 'transform, border-radius',
+          }}
+        >
+          <PanelTopOpen size={16} strokeWidth={1.9} className="shrink-0" />
+          <span className="max-w-0 overflow-hidden opacity-0 transition-all duration-200 ease-out group-hover:ml-2 group-hover:max-w-[155px] group-hover:opacity-100 group-focus-visible:ml-2 group-focus-visible:max-w-[155px] group-focus-visible:opacity-100">
+            Exibir ferramentas
+          </span>
+        </button>
+      )}
+
       {/* Barra de abas (múltiplos PDFs; no máximo 2 visíveis) + controle de tela dividida */}
+      {!isMinimalReadingMode && (
       <div
-        className="relative z-45 flex items-center justify-between gap-2 border-b px-3 py-1.5"
+        className="kt-bar-in relative z-45 flex items-center justify-between gap-2 border-b px-3 py-1.5"
         style={{
           backgroundColor: 'var(--kt-surface)',
           borderColor: 'var(--kt-border)',
@@ -1492,7 +1610,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             <div
               role="region"
               aria-label="Abrir livro na Consulta"
-              className="absolute top-full right-0 z-50 mt-2 w-76 space-y-2 rounded-xl border p-3 shadow-xl"
+              className="kt-popover absolute top-full right-0 z-50 mt-2 w-76 space-y-2 rounded-xl border p-3 shadow-xl"
               style={{
                 backgroundColor: 'var(--kt-surface)',
                 borderColor: 'var(--kt-border)',
@@ -1574,10 +1692,12 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           )}
         </div>
       </div>
+      )}
 
       {/* Barra superior de leitura: navegação acompanha painel selecionado, mas ANOTAR pertence exclusivamente ao ESTUDO */}
+      {!isMinimalReadingMode && (
       <header
-        className="relative z-40 flex flex-wrap items-center justify-between gap-2 border-b px-4 py-2"
+        className="kt-bar-in relative z-40 flex flex-wrap items-center justify-between gap-2 border-b px-4 py-2"
         style={{
           backgroundColor: 'var(--kt-surface)',
           borderColor: 'var(--kt-border)',
@@ -1935,7 +2055,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
               {showAppearancePopover && (
                 <div
-                  className="absolute top-full right-0 z-50 mt-2 w-72 cursor-default space-y-3.5 rounded-xl border p-4 shadow-xl"
+                  className="kt-popover absolute top-full right-0 z-50 mt-2 w-72 cursor-default space-y-3.5 rounded-xl border p-4 shadow-xl"
                   style={{
                     backgroundColor: 'var(--kt-surface)',
                     borderColor: 'var(--kt-border)',
@@ -2130,6 +2250,24 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             </button>
           )}
 
+          <button
+            type="button"
+            data-testid="toggle-minimal-reading-btn"
+            onClick={(e) => toggleMinimalReadingMode(e.currentTarget)}
+            aria-pressed={isMinimalReadingMode}
+            aria-label="Modo leitura minimalista"
+            title="Ocultar barras e deixar apenas o documento para leitura"
+            className="flex h-8 items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium whitespace-nowrap"
+            style={{
+              borderColor: 'var(--kt-border)',
+              backgroundColor: 'var(--kt-surface-elevated)',
+              color: 'var(--kt-text)',
+            }}
+          >
+            <PanelTopClose size={14} strokeWidth={1.75} />
+            <span className="hidden md:inline">Leitura</span>
+          </button>
+
           {showTool('fullscreen') && (
             <button
               type="button"
@@ -2181,9 +2319,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           </button>
         </div>
       </header>
+      )}
 
       {/* Barra secundária de anotação: vinculada EXCLUSIVAMENTE ao lado ESTUDO */}
-      {studyToolbarState?.annotationMode &&
+      {!isMinimalReadingMode &&
+        studyToolbarState?.annotationMode &&
         annotationToolbarLayout !== 'contextual' && (
           <AnnotationToolbar
             layout={annotationToolbarLayout}
@@ -2221,7 +2361,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         )}
 
       {/* Barra guiada da Etapa 2 de "Criar ligação": marcar destino na CONSULTA */}
-      {linkCreation && linkCreation.targetBookHash && (
+      {!isMinimalReadingMode && linkCreation && linkCreation.targetBookHash && (
         <div
           data-testid="link-creation-bar"
           className="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-2 text-xs"
@@ -2371,6 +2511,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 session.tabReadingStates[leftTab.id] ?? leftBook.readingState
               }
               isSplitMode={isSplitActive}
+              hidePaneChrome={isMinimalReadingMode}
               isFocused={effectiveNavRole === leftRole}
               book={leftBook}
               libraryBooks={books}
@@ -2440,6 +2581,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               onScheduleWorkspaceLinksSave={scheduleWorkspaceLinksSave}
               hasDirtyWorkspaceLinks={hasDirtyWorkspaceLinks}
               onReimportRequest={onReimportRequest}
+              pdfReloadEpoch={pdfReloadEpoch}
+              onManageBook={onManageBook}
               onSwitchPaneBook={(nextBook) => {
                 void flushAllEdits().then(() => {
                   if (leftRole === 'reference') {
@@ -2515,6 +2658,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                   rightBook.readingState
                 }
                 isSplitMode={isSplitActive}
+                hidePaneChrome={isMinimalReadingMode}
                 isFocused={effectiveNavRole === rightRole}
                 book={rightBook}
                 libraryBooks={books}
@@ -2586,6 +2730,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 onScheduleWorkspaceLinksSave={scheduleWorkspaceLinksSave}
                 hasDirtyWorkspaceLinks={hasDirtyWorkspaceLinks}
                 onReimportRequest={onReimportRequest}
+                pdfReloadEpoch={pdfReloadEpoch}
+                onManageBook={onManageBook}
                 onSwitchPaneBook={(nextBook) => {
                   void flushAllEdits().then(() => {
                     if (rightRole === 'reference') {
@@ -2642,7 +2788,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           </>
         )}
 
-        {studyToolbarState?.annotationMode &&
+        {!isMinimalReadingMode &&
+          studyToolbarState?.annotationMode &&
           annotationToolbarLayout === 'contextual' && (
             <AnnotationToolbar
               layout="contextual"

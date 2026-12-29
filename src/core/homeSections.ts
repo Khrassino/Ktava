@@ -130,9 +130,12 @@ export function createDefaultAppSettings(): AppSettings {
     coverSize: 'media',
     density: 'confortavel',
     animationIntensity: 'normal',
+    cornerStyle: 'arredondado',
+    sidebarAutoCollapse: true,
     pageAppearance: { ...DEFAULT_PAGE_APPEARANCE },
     toolbarItems: ALL_TOOLBAR_ITEMS.map((item) => item.id),
     annotationToolbarLayout: 'classica',
+    showHomeSections: false,
     homeSections: createDefaultHomeSections(),
     homeCardVisibility: {
       showTitle: true,
@@ -275,3 +278,92 @@ export function createCollectionSection(collection: CollectionRecord): HomeSecti
     collectionId: collection.id,
   };
 }
+
+export function hasSectionLayoutControls(kind: HomeSectionConfig['kind']): boolean {
+  return kind !== 'continue_reading' && kind !== 'collections_overview';
+}
+
+export function areSectionsCustomized(sections: HomeSectionConfig[]): boolean {
+  const defaults = createDefaultHomeSections();
+  if (sections.length !== defaults.length) return true;
+  for (let i = 0; i < sections.length; i++) {
+    const a = sections[i];
+    const b = defaults[i];
+    if (
+      a.id !== b.id ||
+      a.kind !== b.kind ||
+      a.title !== b.title ||
+      a.collectionId !== b.collectionId ||
+      a.visible !== b.visible ||
+      a.layout !== b.layout ||
+      a.limit !== b.limit ||
+      a.sortBy !== b.sortBy
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function isShowHomeSectionsActive(
+  settings: Pick<AppSettings, 'showHomeSections' | 'homeSections'>,
+): boolean {
+  if (typeof settings.showHomeSections === 'boolean') {
+    return settings.showHomeSections;
+  }
+  return areSectionsCustomized(settings.homeSections);
+}
+
+export function normalizeHomeSections(
+  sections: HomeSectionConfig[],
+  collections: CollectionRecord[],
+): HomeSectionConfig[] {
+  if (!Array.isArray(sections) || sections.length === 0) {
+    return createDefaultHomeSections();
+  }
+  const collectionsById = new Map<string, CollectionRecord>();
+  for (const col of collections) {
+    collectionsById.set(col.id, col);
+  }
+
+  const seenIds = new Set<string>();
+  const seenCollectionIds = new Set<string>();
+  const result: HomeSectionConfig[] = [];
+
+  for (const section of sections) {
+    if (!section || !section.id || seenIds.has(section.id)) continue;
+
+    if (section.kind === 'collection') {
+      if (!section.collectionId) continue;
+      const col = collectionsById.get(section.collectionId);
+      if (!col || seenCollectionIds.has(col.id)) continue;
+      seenIds.add(section.id);
+      seenCollectionIds.add(col.id);
+      const rawLimit = Number(section.limit);
+      const safeLimit = Number.isFinite(rawLimit)
+        ? Math.min(50, Math.max(1, Math.round(rawLimit)))
+        : 12;
+      result.push({
+        ...section,
+        title: col.name,
+        limit: safeLimit,
+      });
+      continue;
+    }
+
+    seenIds.add(section.id);
+    const rawLimit = Number(section.limit);
+    const safeLimit = Number.isFinite(rawLimit)
+      ? Math.min(50, Math.max(1, Math.round(rawLimit)))
+      : section.kind === 'continue_reading'
+        ? 1
+        : 12;
+    result.push({
+      ...section,
+      limit: section.kind === 'continue_reading' ? 1 : safeLimit,
+    });
+  }
+
+  return result.length > 0 ? result : createDefaultHomeSections();
+}
+

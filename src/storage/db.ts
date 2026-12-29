@@ -20,6 +20,10 @@ import {
   createDefaultPenAndMarginSettings,
 } from '../core/homeSections';
 import {
+  normalizeToolbarItems,
+  sanitizeAppSettingsCore,
+} from '../core/themes';
+import {
   createBookAnnotationSummaryAccumulator,
   type BookAnnotationStatsSnapshot,
 } from '../core/notebookStyle';
@@ -202,20 +206,12 @@ export async function loadSettings(): Promise<AppSettings> {
   if (!saved) return defaults;
   const penDefaults = createDefaultPenAndMarginSettings();
 
-  // Garante que novos itens padrão da barra (ex: 'annotate') sejam preservados ao atualizar
-  const savedToolbar =
-    Array.isArray(saved.toolbarItems) && saved.toolbarItems.length > 0
-      ? saved.toolbarItems
-      : defaults.toolbarItems;
-  const toolbarWithAnnotate = savedToolbar.includes('annotate')
-    ? savedToolbar
-    : [
-        ...savedToolbar.filter((i) => i !== 'fullscreen'),
-        'annotate' as const,
-        ...(savedToolbar.includes('fullscreen') ? ['fullscreen' as const] : []),
-      ];
+  const toolbarItems = normalizeToolbarItems(
+    saved.toolbarItems,
+    defaults.toolbarItems,
+  );
 
-  return {
+  const merged: AppSettings = {
     ...defaults,
     ...saved,
     pageAppearance: {
@@ -233,15 +229,11 @@ export async function loadSettings(): Promise<AppSettings> {
         saved.penAndMargin?.defaultMarginBackgroundColor ??
         penDefaults.defaultMarginBackgroundColor,
       defaultLeftMarginRatio:
-        saved.penAndMargin?.defaultLeftMarginRatio === 0.36
-          ? penDefaults.defaultLeftMarginRatio
-          : (saved.penAndMargin?.defaultLeftMarginRatio ??
-            penDefaults.defaultLeftMarginRatio),
+        saved.penAndMargin?.defaultLeftMarginRatio ??
+        penDefaults.defaultLeftMarginRatio,
       defaultRightMarginRatio:
-        saved.penAndMargin?.defaultRightMarginRatio === 0.36
-          ? penDefaults.defaultRightMarginRatio
-          : (saved.penAndMargin?.defaultRightMarginRatio ??
-            penDefaults.defaultRightMarginRatio),
+        saved.penAndMargin?.defaultRightMarginRatio ??
+        penDefaults.defaultRightMarginRatio,
       autoSaveInterval:
         saved.penAndMargin?.autoSaveInterval ?? penDefaults.autoSaveInterval,
       cursor: {
@@ -262,7 +254,7 @@ export async function loadSettings(): Promise<AppSettings> {
       Array.isArray(saved.homeSections) && saved.homeSections.length > 0
         ? saved.homeSections
         : defaults.homeSections,
-    toolbarItems: toolbarWithAnnotate,
+    toolbarItems,
     splitScreen: {
       enabled: Boolean(saved.splitScreen?.enabled),
       secondaryBookHash: saved.splitScreen?.secondaryBookHash ?? null,
@@ -273,6 +265,8 @@ export async function loadSettings(): Promise<AppSettings> {
           : 0.5,
     },
   };
+
+  return sanitizeAppSettingsCore(merged, defaults);
 }
 
 export async function saveSettings(settings: AppSettings): Promise<void> {
@@ -1116,6 +1110,25 @@ export async function updateFileHandleForBook(
   const tx = db.transaction('fileHandles', 'readwrite');
   tx.objectStore('fileHandles').put({ contentHash, handle: fileHandle });
   await txDone(tx);
+}
+
+/**
+ * Remove o binário/handle recém-gravado caso a persistência de metadados do
+ * livro falhe durante a importação, evitando arquivos órfãos no armazenamento.
+ */
+export async function rollbackStoredPdf(
+  contentHash: string,
+  writtenMode: PdfStorageMode,
+): Promise<void> {
+  if (writtenMode === 'fs-handle') {
+    await deleteFileHandleForBook(contentHash);
+    return;
+  }
+  if (writtenMode === 'opfs') {
+    await deletePdfFromOpfs(contentHash);
+    return;
+  }
+  await deletePdfFromIdb(contentHash);
 }
 
 export interface PdfLoadResult {

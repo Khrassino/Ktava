@@ -1,21 +1,32 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Check,
   FileOutput,
   FolderPlus,
+  HardDrive,
   Hash,
   ImagePlus,
+  Link2,
+  RefreshCw,
   Trash2,
   X,
 } from 'lucide-react';
+import {
+  findDuplicateCollection,
+  formatStorageModeDescription,
+  formatStorageModeLabel,
+  validateCustomCoverFile,
+} from '../core/docManagement';
 import { NOTEBOOK_VARIANTS, type NotebookPalette } from '../core/notebookStyle';
+import { formatBytesPtBr } from '../core/storageStats';
 import { useCoverPalette } from '../hooks/useCoverPalette';
 import {
   destroyPdfDocument,
   openPdfDocument,
   renderThumbnailDataUrl,
 } from '../pdf/pdfEngine';
-import { loadPdfBuffer } from '../storage/db';
+import { loadPdfBuffer, readPdfForBackupWithStatus } from '../storage/db';
+import { relinkBookPdf, tryOpenFilePickerHandles } from '../storage/importPdf';
 import type {
   BookRecord,
   CollectionRecord,
@@ -172,10 +183,18 @@ interface BookSettingsModalProps {
     contentHash: string,
     updater: (current: BookRecord) => BookRecord,
   ) => Promise<BookRecord | null>;
+  onBookRelinked?: (updated: BookRecord) => void;
   onCreateCollection: (name: string) => Promise<CollectionRecord>;
   onRemoveBook: (contentHash: string) => Promise<void>;
   onExportBook?: (book: BookRecord) => void;
 }
+
+type FileCheckState =
+  | { status: 'idle' }
+  | { status: 'checking' }
+  | { status: 'ok'; message: string }
+  | { status: 'warning'; message: string }
+  | { status: 'error'; message: string };
 
 export const BookSettingsModal: React.FC<BookSettingsModalProps> = ({
   book,
@@ -183,6 +202,7 @@ export const BookSettingsModal: React.FC<BookSettingsModalProps> = ({
   onClose,
   onSaveBook,
   onPatchBook,
+  onBookRelinked,
   onCreateCollection,
   onRemoveBook,
   onExportBook,
@@ -193,6 +213,9 @@ export const BookSettingsModal: React.FC<BookSettingsModalProps> = ({
     book?.collectionIds ?? [],
   );
   const [newCollectionName, setNewCollectionName] = useState('');
+  const [collectionFeedback, setCollectionFeedback] = useState<string | null>(
+    null,
+  );
   const [coverDataUrl, setCoverDataUrl] = useState<string | null>(
     book?.coverDataUrl ?? null,
   );
@@ -203,12 +226,30 @@ export const BookSettingsModal: React.FC<BookSettingsModalProps> = ({
   const [isRenderingCover, setIsRenderingCover] = useState(false);
   const [coverError, setCoverError] = useState<string | null>(null);
   const [confirmRemove, setConfirmRemove] = useState(false);
+  const [isSaving, setIsSaving] = useState(false);
+  const [isRemoving, setIsRemoving] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [fileCheck, setFileCheck] = useState<FileCheckState>({ status: 'idle' });
+  const [isRelinking, setIsRelinking] = useState(false);
   const [pageNumberRules, setPageNumberRules] = useState<PageNumberOffsetRule[]>(
     book?.pageNumberRules ?? [],
   );
   const [showPageRulesModal, setShowPageRulesModal] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const relinkFileInputRef = useRef<HTMLInputElement | null>(null);
+  const relinkPreferLocalRef = useRef(false);
   const livePalette = useCoverPalette(book?.contentHash ?? 'preview', coverDataUrl);
+
+  useEffect(() => {
+    if (!book || showPageRulesModal) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !isSaving && !isRemoving && !isRelinking) {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [book, showPageRulesModal, isSaving, isRemoving, isRelinking, onClose]);
 
   if (!book) return null;
 
@@ -218,15 +259,28 @@ export const BookSettingsModal: React.FC<BookSettingsModalProps> = ({
     );
   };
 
-  const handleAddCollection = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleAddCollection = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    setCollectionFeedback(null);
     const trimmed = newCollectionName.trim();
     if (!trimmed) return;
-    const created = await onCreateCollection(trimmed);
-    setSelectedCollections((prev) =>
-      prev.includes(created.id) ? prev : [...prev, created.id],
-    );
-    setNewCollectionName('');
+    try {
+      const existing = findDuplicateCollection(collections, trimmed);
+      const created = existing ?? (await onCreateCollection(trimmed));
+      setSelectedCollections((prev) =>
+        prev.includes(created.id) ? prev : [...prev, created.id],
+      );
+      setNewCollectionName('');
+      if (existing) {
+        setCollectionFeedback(
+          `Coleção "${existing.name}" já existe e foi selecionada.`,
+        );
+      }
+    } catch (err) {
+      setCollectionFeedback(
+        err instanceof Error ? err.message : 'Não foi possível criar a coleção.',
+      );
+    }
   };
 
   const handleRenderPageCover = async () => {
@@ -255,42 +309,185 @@ export const BookSettingsModal: React.FC<BookSettingsModalProps> = ({
   };
 
   const handleUploadCustomCover = (e: React.ChangeEvent<HTMLInputElement>) => {
+    setCoverError(null);
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
+    const validation = validateCustomCoverFile(file);
+    if (!validation.ok) {
+      setCoverError(validation.error);
+      return;
+    }
     const reader = new FileReader();
     reader.onload = () => {
       if (typeof reader.result === 'string') {
         setCoverDataUrl(reader.result);
         setCoverPage(0);
+      } else {
+        setCoverError('Não foi possível ler a imagem selecionada.');
       }
+    };
+    reader.onerror = () => {
+      setCoverError('Falha ao ler o arquivo de imagem selecionado.');
     };
     reader.readAsDataURL(file);
   };
 
-  const handleSave = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const metadataPatch = {
-      title: title.trim() || book.title,
-      author: author.trim() || undefined,
-      collectionIds: selectedCollections,
-      coverDataUrl,
-      coverPage,
-      notebookVariant:
-        notebookVariant === 'arredondada' ? undefined : notebookVariant,
-      pageNumberRules,
-    };
-    if (onPatchBook) {
-      await onPatchBook(book.contentHash, (curr) => ({
-        ...curr,
-        ...metadataPatch,
-      }));
-    } else {
-      await onSaveBook({
-        ...book,
-        ...metadataPatch,
+  const handleCheckFileAvailability = async () => {
+    setFileCheck({ status: 'checking' });
+    try {
+      const res = await readPdfForBackupWithStatus(book);
+      if (res.reason === 'ok' && res.source) {
+        const sourceLabel = formatStorageModeLabel(res.source);
+        if (res.usedFallbackSource) {
+          setFileCheck({
+            status: 'warning',
+            message: `Cópia de segurança íntegra encontrada em ${sourceLabel}, mas o arquivo principal está indisponível ou sem permissão.`,
+          });
+        } else {
+          setFileCheck({
+            status: 'ok',
+            message: `Arquivo íntegro e disponível (${sourceLabel}).`,
+          });
+        }
+        return;
+      }
+      if (res.reason === 'permission-required') {
+        setFileCheck({
+          status: 'warning',
+          message:
+            'Permissão de leitura necessária no arquivo original. Reabra o livro ou salve uma cópia local.',
+        });
+        return;
+      }
+      if (res.reason === 'integrity-mismatch') {
+        setFileCheck({
+          status: 'error',
+          message:
+            res.error ?? 'O arquivo encontrado não corresponde ao documento original.',
+        });
+        return;
+      }
+      setFileCheck({
+        status: 'error',
+        message:
+          res.error ??
+          'Arquivo PDF não encontrado. Reconecte o mesmo arquivo para restaurar o acesso.',
+      });
+    } catch {
+      setFileCheck({
+        status: 'error',
+        message: 'Não foi possível verificar o arquivo neste momento.',
       });
     }
-    onClose();
+  };
+
+  const applyRelinkInput = async (
+    file: File,
+    fileHandle: FileSystemFileHandle | null,
+    preferLocalCopy: boolean,
+  ) => {
+    setIsRelinking(true);
+    setFileCheck({ status: 'checking' });
+    try {
+      const result = await relinkBookPdf(book, {
+        file,
+        fileHandle,
+        preferLocalCopy,
+      });
+      if (result.status === 'mismatch' || !result.book) {
+        setFileCheck({
+          status: 'error',
+          message:
+            result.message ??
+            'O arquivo selecionado não é o mesmo PDF original (hash diferente).',
+        });
+        return;
+      }
+      onBookRelinked?.(result.book);
+      setFileCheck({
+        status: 'ok',
+        message: preferLocalCopy
+          ? `Cópia local salva com sucesso (${formatStorageModeLabel(result.book.storageMode)}).`
+          : `Arquivo reconectado (${formatStorageModeLabel(result.book.storageMode)}).`,
+      });
+    } catch (err) {
+      setFileCheck({
+        status: 'error',
+        message:
+          err instanceof Error
+            ? `Falha ao reconectar PDF: ${err.message}`
+            : 'Falha ao reconectar o arquivo PDF.',
+      });
+    } finally {
+      setIsRelinking(false);
+    }
+  };
+
+  const handleRelinkClick = async (preferLocalCopy: boolean) => {
+    relinkPreferLocalRef.current = preferLocalCopy;
+    if (preferLocalCopy) {
+      relinkFileInputRef.current?.click();
+      return;
+    }
+    const picked = await tryOpenFilePickerHandles({ multiple: false });
+    if (picked === null) {
+      relinkFileInputRef.current?.click();
+      return;
+    }
+    if (picked.length === 0) return;
+    await applyRelinkInput(
+      picked[0].file,
+      picked[0].fileHandle ?? null,
+      false,
+    );
+  };
+
+  const handleRelinkFileChange = async (
+    e: React.ChangeEvent<HTMLInputElement>,
+  ) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    await applyRelinkInput(file, null, relinkPreferLocalRef.current);
+  };
+
+  const handleSave = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setActionError(null);
+    setIsSaving(true);
+    try {
+      const metadataPatch = {
+        title: title.trim() || book.title,
+        author: author.trim() || undefined,
+        collectionIds: selectedCollections,
+        coverDataUrl,
+        coverPage,
+        notebookVariant:
+          notebookVariant === 'arredondada' ? undefined : notebookVariant,
+        pageNumberRules,
+      };
+      if (onPatchBook) {
+        await onPatchBook(book.contentHash, (curr) => ({
+          ...curr,
+          ...metadataPatch,
+        }));
+      } else {
+        await onSaveBook({
+          ...book,
+          ...metadataPatch,
+        });
+      }
+      onClose();
+    } catch (err) {
+      setActionError(
+        err instanceof Error
+          ? `Não foi possível salvar as alterações: ${err.message}`
+          : 'Não foi possível salvar as alterações.',
+      );
+    } finally {
+      setIsSaving(false);
+    }
   };
 
   return (
@@ -427,7 +624,7 @@ export const BookSettingsModal: React.FC<BookSettingsModalProps> = ({
                   </button>
                 </div>
 
-                <div>
+                <div className="flex flex-wrap items-center gap-2">
                   <input
                     ref={fileInputRef}
                     type="file"
@@ -447,10 +644,26 @@ export const BookSettingsModal: React.FC<BookSettingsModalProps> = ({
                     <ImagePlus size={14} strokeWidth={1.75} />
                     <span>Escolher imagem personalizada</span>
                   </button>
+                  {coverDataUrl && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCoverDataUrl(null);
+                        setCoverPage(0);
+                        setCoverError(null);
+                      }}
+                      className="text-xs hover:underline"
+                      style={{ color: 'var(--kt-text-muted)' }}
+                    >
+                      Remover capa
+                    </button>
+                  )}
                 </div>
 
                 {coverError && (
-                  <p className="text-xs text-red-400">{coverError}</p>
+                  <p role="alert" className="text-xs text-red-400">
+                    {coverError}
+                  </p>
                 )}
               </div>
             </div>
@@ -536,7 +749,16 @@ export const BookSettingsModal: React.FC<BookSettingsModalProps> = ({
                 type="text"
                 placeholder="Nova coleção (ex.: Teologia)"
                 value={newCollectionName}
-                onChange={(e) => setNewCollectionName(e.target.value)}
+                onChange={(e) => {
+                  setNewCollectionName(e.target.value);
+                  if (collectionFeedback) setCollectionFeedback(null);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    void handleAddCollection();
+                  }
+                }}
                 className="flex-1 rounded-lg border px-3 py-1.5 text-sm"
                 style={{
                   backgroundColor: 'var(--kt-surface-elevated)',
@@ -545,7 +767,7 @@ export const BookSettingsModal: React.FC<BookSettingsModalProps> = ({
               />
               <button
                 type="button"
-                onClick={handleAddCollection}
+                onClick={() => void handleAddCollection()}
                 className="kt-btn flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium"
                 style={{
                   borderColor: 'var(--kt-border)',
@@ -556,6 +778,11 @@ export const BookSettingsModal: React.FC<BookSettingsModalProps> = ({
                 <span>Criar</span>
               </button>
             </div>
+            {collectionFeedback && (
+              <p className="text-xs" style={{ color: 'var(--kt-text-muted)' }}>
+                {collectionFeedback}
+              </p>
+            )}
           </div>
 
           <div
@@ -631,6 +858,112 @@ export const BookSettingsModal: React.FC<BookSettingsModalProps> = ({
           )}
 
           <div
+            className="space-y-3 border-t pt-4"
+            style={{ borderColor: 'var(--kt-border)' }}
+            data-testid="book-settings-file-section"
+          >
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div className="min-w-0">
+                <span
+                  className="block text-xs font-medium"
+                  style={{ color: 'var(--kt-text-muted)' }}
+                >
+                  Arquivo e armazenamento
+                </span>
+                <p className="mt-1 truncate text-xs font-medium" title={book.fileName}>
+                  {book.fileName} · {formatBytesPtBr(book.fileSize)}
+                </p>
+                <p className="mt-0.5 text-[11px]" style={{ color: 'var(--kt-text-muted)' }}>
+                  {formatStorageModeLabel(book.storageMode)} —{' '}
+                  {formatStorageModeDescription(book.storageMode)}
+                </p>
+              </div>
+              <span
+                className="shrink-0 font-mono-tabular text-[10px]"
+                style={{ color: 'var(--kt-text-muted)' }}
+                title={book.contentHash}
+              >
+                {book.contentHash.slice(0, 12)}…
+              </span>
+            </div>
+
+            <input
+              ref={relinkFileInputRef}
+              type="file"
+              accept="application/pdf,.pdf"
+              onChange={(e) => void handleRelinkFileChange(e)}
+              className="hidden"
+            />
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={fileCheck.status === 'checking' || isRelinking}
+                onClick={() => void handleCheckFileAvailability()}
+                className="kt-btn flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium disabled:opacity-60"
+                style={{
+                  borderColor: 'var(--kt-border)',
+                  backgroundColor: 'var(--kt-surface-elevated)',
+                }}
+              >
+                <RefreshCw
+                  size={13}
+                  strokeWidth={1.75}
+                  className={fileCheck.status === 'checking' ? 'animate-spin' : undefined}
+                />
+                <span>
+                  {fileCheck.status === 'checking' ? 'Verificando...' : 'Verificar arquivo'}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                disabled={isRelinking}
+                onClick={() => void handleRelinkClick(false)}
+                className="kt-btn flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium disabled:opacity-60"
+                style={{
+                  borderColor: 'var(--kt-border)',
+                  backgroundColor: 'var(--kt-surface-elevated)',
+                }}
+              >
+                <Link2 size={13} strokeWidth={1.75} />
+                <span>{isRelinking ? 'Reconectando...' : 'Reconectar PDF...'}</span>
+              </button>
+
+              {book.storageMode === 'fs-handle' && (
+                <button
+                  type="button"
+                  disabled={isRelinking}
+                  onClick={() => void handleRelinkClick(true)}
+                  className="kt-btn flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium disabled:opacity-60"
+                  style={{
+                    borderColor: 'var(--kt-border)',
+                    backgroundColor: 'var(--kt-surface-elevated)',
+                  }}
+                >
+                  <HardDrive size={13} strokeWidth={1.75} />
+                  <span>Salvar cópia local...</span>
+                </button>
+              )}
+            </div>
+
+            {fileCheck.status !== 'idle' && fileCheck.status !== 'checking' && (
+              <p
+                role={fileCheck.status === 'error' ? 'alert' : 'status'}
+                className={`text-xs leading-relaxed ${
+                  fileCheck.status === 'error'
+                    ? 'text-red-400'
+                    : fileCheck.status === 'warning'
+                      ? 'text-amber-400'
+                      : 'text-emerald-400'
+                }`}
+              >
+                {fileCheck.message}
+              </p>
+            )}
+          </div>
+
+          <div
             className="border-t pt-4"
             style={{ borderColor: 'var(--kt-border)' }}
           >
@@ -657,26 +990,46 @@ export const BookSettingsModal: React.FC<BookSettingsModalProps> = ({
                 <div className="flex gap-2">
                   <button
                     type="button"
+                    disabled={isRemoving}
                     onClick={() => setConfirmRemove(false)}
-                    className="rounded-md border px-2.5 py-1"
+                    className="rounded-md border px-2.5 py-1 disabled:opacity-60"
                     style={{ borderColor: 'var(--kt-border)' }}
                   >
                     Cancelar
                   </button>
                   <button
                     type="button"
+                    disabled={isRemoving}
                     onClick={async () => {
-                      await onRemoveBook(book.contentHash);
-                      onClose();
+                      setActionError(null);
+                      setIsRemoving(true);
+                      try {
+                        await onRemoveBook(book.contentHash);
+                        onClose();
+                      } catch (err) {
+                        setActionError(
+                          err instanceof Error
+                            ? `Não foi possível remover o livro: ${err.message}`
+                            : 'Não foi possível remover o livro da biblioteca.',
+                        );
+                      } finally {
+                        setIsRemoving(false);
+                      }
                     }}
-                    className="rounded-md bg-red-600 px-2.5 py-1 font-medium text-white"
+                    className="rounded-md bg-red-600 px-2.5 py-1 font-medium text-white disabled:opacity-60"
                   >
-                    Confirmar remoção
+                    {isRemoving ? 'Removendo...' : 'Confirmar remoção'}
                   </button>
                 </div>
               </div>
             )}
           </div>
+
+          {actionError && (
+            <p role="alert" className="text-xs text-red-400">
+              {actionError}
+            </p>
+          )}
         </div>
 
         <div
@@ -685,21 +1038,23 @@ export const BookSettingsModal: React.FC<BookSettingsModalProps> = ({
         >
           <button
             type="button"
+            disabled={isSaving || isRemoving}
             onClick={onClose}
-            className="kt-btn rounded-lg border px-4 py-2 text-xs font-medium"
+            className="kt-btn rounded-lg border px-4 py-2 text-xs font-medium disabled:opacity-60"
             style={{ borderColor: 'var(--kt-border)' }}
           >
             Cancelar
           </button>
           <button
             type="submit"
-            className="kt-btn-primary rounded-lg px-4 py-2 text-xs font-semibold"
+            disabled={isSaving || isRemoving}
+            className="kt-btn-primary rounded-lg px-4 py-2 text-xs font-semibold disabled:opacity-60"
             style={{
               backgroundColor: 'var(--kt-accent)',
               color: 'var(--kt-accent-contrast)',
             }}
           >
-            Salvar alterações
+            {isSaving ? 'Salvando...' : 'Salvar alterações'}
           </button>
         </div>
       </form>

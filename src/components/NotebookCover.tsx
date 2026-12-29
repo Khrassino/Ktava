@@ -114,7 +114,10 @@ export const NotebookCover: React.FC<NotebookCoverProps> = ({
   );
 
   // Exibido somente quando o PDF ainda não possui imagem de capa
-  const renderTypographicCover = (bgStyle: React.CSSProperties, inkColor: string) => (
+  const renderTypographicCover = (
+    bgStyle: React.CSSProperties,
+    inkColor: string,
+  ) => (
     <div
       className="flex h-full w-full flex-col items-center justify-center p-5 text-center"
       style={{ ...bgStyle, color: inkColor }}
@@ -139,9 +142,9 @@ export const NotebookCover: React.FC<NotebookCoverProps> = ({
     </div>
   );
 
-  // Dobra minimalista e nítida na ponta inferior direita (somente estilo folha)
+  // Dobra realista na ponta inferior direita (somente estilo folha)
   const renderCornerCurl = () => {
-    const foldSize = isLg ? '62px' : '36px';
+    const foldSize = isLg ? '76px' : '46px';
     return (
       <>
         {/* Fundo creme revelado atrás da ponta dobrada */}
@@ -152,11 +155,11 @@ export const NotebookCover: React.FC<NotebookCoverProps> = ({
             width: foldSize,
             height: foldSize,
             background:
-              'linear-gradient(135deg, transparent 49%, rgba(0,0,0,0.22) 50%, #F4EFE4 52%, #EAE2D2 100%)',
+              'linear-gradient(135deg, transparent 48%, rgba(0,0,0,0.28) 50%, #F4EFE4 52.5%, #E3D9C5 100%)',
             clipPath: 'polygon(100% 0, 100% 100%, 0 100%)',
             transformOrigin: '100% 100%',
-            transform: 'scale(calc(0.14 + var(--nb-open, 0) * 0.86))',
-            opacity: 'calc(0.2 + var(--nb-open, 0) * 0.8)',
+            transform: 'scale(calc(0.16 + var(--nb-open, 0) * 0.84))',
+            opacity: 'calc(0.24 + var(--nb-open, 0) * 0.76)',
           }}
         />
         {/* Verso triangular da folha dobrado para dentro */}
@@ -167,13 +170,13 @@ export const NotebookCover: React.FC<NotebookCoverProps> = ({
             width: foldSize,
             height: foldSize,
             background:
-              'linear-gradient(315deg, #E2D8C5 0%, #FAF6EE 62%, #EFE8D9 100%)',
+              'linear-gradient(315deg, #DDD2BC 0%, #FCF8F1 58%, #ECE4D4 100%)',
             clipPath: 'polygon(0 100%, 100% 0, 0 0)',
             transformOrigin: '100% 100%',
             transform:
-              'translate(calc(var(--nb-open, 0) * -1px), calc(var(--nb-open, 0) * -1px)) scale(calc(0.14 + var(--nb-open, 0) * 0.86))',
-            boxShadow: '-3px -3px 10px rgba(0,0,0,0.28)',
-            opacity: 'calc(0.16 + var(--nb-open, 0) * 0.84)',
+              'translate(calc(var(--nb-open, 0) * -2px), calc(var(--nb-open, 0) * -2px)) scale(calc(0.16 + var(--nb-open, 0) * 0.84))',
+            boxShadow: '-4px -4px 12px rgba(0,0,0,0.32)',
+            opacity: 'calc(0.2 + var(--nb-open, 0) * 0.8)',
           }}
         />
       </>
@@ -185,6 +188,7 @@ export const NotebookCover: React.FC<NotebookCoverProps> = ({
     if (variant === 'arredondada') {
       return (
         <div
+          data-cover-radius="true"
           className="relative h-full w-full overflow-hidden"
           style={{
             borderRadius: outerRadius,
@@ -218,6 +222,7 @@ export const NotebookCover: React.FC<NotebookCoverProps> = ({
     if (variant === 'couro') {
       return (
         <div
+          data-cover-radius="true"
           className="relative h-full w-full overflow-hidden"
           style={{
             borderRadius: outerRadius,
@@ -249,7 +254,7 @@ export const NotebookCover: React.FC<NotebookCoverProps> = ({
               backgroundImage: LEATHER_GRAIN_DATA_URI,
               backgroundSize: isLg ? '130px 130px' : '84px 84px',
               mixBlendMode: 'soft-light',
-              opacity: 0.42,
+              opacity: 0.45,
             }}
             aria-hidden="true"
           />
@@ -274,6 +279,7 @@ export const NotebookCover: React.FC<NotebookCoverProps> = ({
     if (variant === 'espiral') {
       return (
         <div
+          data-cover-radius="true"
           className="relative h-full w-full overflow-hidden"
           style={{
             borderRadius: outerRadius,
@@ -301,6 +307,7 @@ export const NotebookCover: React.FC<NotebookCoverProps> = ({
             {Array.from({ length: spiralCount }).map((_, idx) => (
               <span
                 key={idx}
+                data-preserve-circle="true"
                 className="rounded-full"
                 style={{
                   width: isLg ? '8px' : '4.5px',
@@ -329,6 +336,7 @@ export const NotebookCover: React.FC<NotebookCoverProps> = ({
     if (variant === 'elastico') {
       return (
         <div
+          data-cover-radius="true"
           className="relative h-full w-full overflow-hidden"
           style={{
             borderRadius: outerRadius,
@@ -386,6 +394,7 @@ export const NotebookCover: React.FC<NotebookCoverProps> = ({
     if (variant === 'tecido') {
       return (
         <div
+          data-cover-radius="true"
           className="relative h-full w-full overflow-hidden"
           style={{
             borderRadius: outerRadius,
@@ -437,6 +446,7 @@ export const NotebookCover: React.FC<NotebookCoverProps> = ({
     if (variant === 'pilha') {
       return (
         <div
+          data-cover-radius="true"
           className="relative h-full w-full overflow-hidden border"
           style={{
             borderRadius: outerRadius,
@@ -478,6 +488,7 @@ export const NotebookCover: React.FC<NotebookCoverProps> = ({
     if (variant === 'folha') {
       return (
         <div
+          data-cover-radius="true"
           className="relative h-full w-full overflow-hidden border"
           style={{
             borderRadius: outerRadius,
@@ -504,6 +515,7 @@ export const NotebookCover: React.FC<NotebookCoverProps> = ({
             {Array.from({ length: binderHoleCount }).map((_, idx) => (
               <span
                 key={idx}
+                data-preserve-circle="true"
                 className="rounded-full"
                 style={{
                   width: isLg ? '8px' : '4.5px',
@@ -533,6 +545,7 @@ export const NotebookCover: React.FC<NotebookCoverProps> = ({
     /* 7. Destacável: página de bloco de notas presa à faixa superior */
     return (
       <div
+        data-cover-radius="true"
         className="relative h-full w-full overflow-hidden border"
         style={{
           borderRadius: outerRadius,
@@ -575,20 +588,20 @@ export const NotebookCover: React.FC<NotebookCoverProps> = ({
 
   // Transformação principal do elemento da frente conforme família física
   // - Cadernos abrem pela margem esquerda (0% center)
-  // - Folha permanece plana e apenas dobra a ponta inferior direita
+  // - Folha (página) levanta em 3D com leve inclinação de papel solto, deslizando a luz e revelando folha inferior
   // - Destacável (bloco de notas) levanta de baixo para cima a partir da faixa superior
   const frontTransformOrigin =
     variant === 'destacavel'
       ? `center ${padHeaderHeight}px`
       : variant === 'folha'
-        ? 'center center'
+        ? '6% 18%'
         : '0% center';
 
   const frontTransform =
     motionFamily === 'stack'
       ? `translateY(calc(var(--nb-open, 0) * -${isLg ? 5 : 3}px)) rotate(calc(var(--nb-open, 0) * 1.4deg))`
       : variant === 'folha'
-        ? 'translateZ(0.5px)'
+        ? `translate3d(calc(var(--nb-open, 0) * -${isLg ? 5 : 3}px), calc(var(--nb-open, 0) * -${isLg ? 10 : 7}px), calc(var(--nb-open, 0) * ${isLg ? 20 : 14}px)) rotateZ(calc(var(--nb-open, 0) * -${isLg ? 2.4 : 3.2}deg)) rotateY(calc(var(--nb-open, 0) * -${isLg ? 14 : 18}deg)) rotateX(calc(var(--nb-open, 0) * ${isLg ? 5 : 7}deg)) scale(calc(1 + var(--nb-open, 0) * 0.032))`
         : variant === 'destacavel'
           ? `translateZ(0.5px) rotateX(calc(var(--nb-open, 0) * ${isLg ? 26 : 32}deg))`
           : `translateZ(0.5px) rotateY(calc(var(--nb-open, 0) * -${isLg ? 18 : 24}deg))`;
@@ -851,6 +864,7 @@ export const NotebookCover: React.FC<NotebookCoverProps> = ({
         <>
           <div
             aria-hidden="true"
+            data-cover-radius="true"
             className="pointer-events-none absolute inset-0 z-[2] border shadow-md"
             style={{
               borderRadius: outerRadius,
@@ -862,6 +876,7 @@ export const NotebookCover: React.FC<NotebookCoverProps> = ({
           />
           <div
             aria-hidden="true"
+            data-cover-radius="true"
             className="pointer-events-none absolute inset-0 z-[3] border shadow-md"
             style={{
               borderRadius: outerRadius,
@@ -873,6 +888,7 @@ export const NotebookCover: React.FC<NotebookCoverProps> = ({
           />
           <div
             aria-hidden="true"
+            data-cover-radius="true"
             className="pointer-events-none absolute inset-0 z-[4] border shadow-sm"
             style={{
               borderRadius: outerRadius,
@@ -889,6 +905,7 @@ export const NotebookCover: React.FC<NotebookCoverProps> = ({
           {/* Base de papelão do bloco */}
           <div
             aria-hidden="true"
+            data-cover-radius="true"
             className="pointer-events-none absolute inset-x-0 top-0 z-[1] border"
             style={{
               bottom: isLg ? '-9px' : '-6px',
@@ -904,6 +921,7 @@ export const NotebookCover: React.FC<NotebookCoverProps> = ({
           {/* Camada inferior de folhas do bloco */}
           <div
             aria-hidden="true"
+            data-cover-radius="true"
             className="pointer-events-none absolute inset-x-0 top-0 z-[2] border"
             style={{
               bottom: isLg ? '-6px' : '-4px',
@@ -916,6 +934,7 @@ export const NotebookCover: React.FC<NotebookCoverProps> = ({
           {/* Camada intermediária */}
           <div
             aria-hidden="true"
+            data-cover-radius="true"
             className="pointer-events-none absolute inset-x-0 top-0 z-[3] border"
             style={{
               bottom: isLg ? '-3px' : '-2px',
@@ -928,6 +947,7 @@ export const NotebookCover: React.FC<NotebookCoverProps> = ({
           {/* Próxima folha lisa do bloco revelada ao levantar a página de cima */}
           <div
             aria-hidden="true"
+            data-cover-radius="true"
             className="pointer-events-none absolute inset-0 z-[5] overflow-hidden border"
             style={{
               borderRadius: outerRadius,
@@ -948,42 +968,55 @@ export const NotebookCover: React.FC<NotebookCoverProps> = ({
         </>
       ) : (
         <>
-          {/* Contracapa / base traseira (recuada em Z para nunca sobrepor a capa frontal) */}
+          {/* Contracapa / folha de apoio traseira */}
           <div
             aria-hidden="true"
+            data-cover-radius="true"
             className="pointer-events-none absolute inset-0 z-[2]"
             style={{
               borderRadius: outerRadius,
-              backgroundColor: variant === 'folha' ? '#E4DCCB' : palette.spine,
+              backgroundColor: variant === 'folha' ? '#DDD4C0' : palette.spine,
               boxShadow: isLg
                 ? '0 26px 50px -18px rgba(0, 0, 0, 0.58)'
                 : '0 14px 24px -10px rgba(0, 0, 0, 0.48)',
-              transform: 'translateZ(-2px)',
+              transform:
+                variant === 'folha'
+                  ? `translate3d(calc(var(--nb-open, 0) * ${isLg ? 8 : 5}px), calc(var(--nb-open, 0) * ${isLg ? 10 : 6}px), -4px) rotate(calc(var(--nb-open, 0) * 2.8deg))`
+                  : 'translateZ(-2px)',
+              willChange: variant === 'folha' ? 'transform' : undefined,
             }}
           />
 
-          {/* Miolo creme interno revelado quando cadernos abrem (sem pautas na variação folha) */}
+          {/* Miolo creme interno revelado quando cadernos abrem ou sombra/folha sob a página */}
           <div
             aria-hidden="true"
+            data-cover-radius="true"
             className="pointer-events-none absolute z-[5] flex flex-col justify-start overflow-hidden border"
             style={{
-              top: isLg ? '4px' : '2.5px',
-              bottom: isLg ? '4px' : '2.5px',
-              left: variant === 'espiral' ? '8%' : variant === 'folha' ? '2px' : '5%',
-              right: isLg ? '4px' : '2.5px',
+              top: variant === 'folha' ? '0px' : isLg ? '4px' : '2.5px',
+              bottom: variant === 'folha' ? '0px' : isLg ? '4px' : '2.5px',
+              left: variant === 'espiral' ? '8%' : variant === 'folha' ? '0px' : '5%',
+              right: variant === 'folha' ? '0px' : isLg ? '4px' : '2.5px',
               borderRadius: hasUniformRoundedCorners
                 ? isLg
                   ? '18px'
                   : '12px'
                 : outerRadius,
-              backgroundColor: variant === 'folha' ? '#FAF7F0' : '#F5EFE2',
+              backgroundColor: variant === 'folha' ? '#F3ECE0' : '#F5EFE2',
               borderColor: 'rgba(130, 114, 88, 0.35)',
               backgroundImage:
                 variant === 'folha'
-                  ? undefined
+                  ? 'linear-gradient(135deg, rgba(0, 0, 0, 0.08) 0%, transparent 45%, rgba(0, 0, 0, 0.14) 100%)'
                   : 'repeating-linear-gradient(180deg, transparent 0px, transparent 10px, rgba(130, 114, 88, 0.14) 10px, rgba(130, 114, 88, 0.14) 11px), linear-gradient(90deg, rgba(60, 48, 32, 0.24) 0%, rgba(255,255,255,0.22) 14%, transparent 38%, rgba(80, 62, 38, 0.16) 94%, rgba(60, 48, 32, 0.28) 100%)',
               padding: isLg ? '22px 20px 18px 26px' : '11px 10px 10px 14px',
-              transform: 'translateZ(-1px)',
+              transform:
+                variant === 'folha'
+                  ? `translate3d(calc(var(--nb-open, 0) * ${isLg ? 4 : 2.5}px), calc(var(--nb-open, 0) * ${isLg ? 5 : 3}px), -2px) rotate(calc(var(--nb-open, 0) * 1.4deg))`
+                  : 'translateZ(-1px)',
+              boxShadow:
+                variant === 'folha'
+                  ? '0 18px 34px -14px rgba(0, 0, 0, 0.45)'
+                  : undefined,
             }}
           >
             {variant !== 'folha' && (
@@ -1027,23 +1060,41 @@ export const NotebookCover: React.FC<NotebookCoverProps> = ({
       >
         {renderCoverFace()}
 
-        {/* Reflexo especular sutil acompanhando o movimento */}
+        {/* Reflexo especular / varredura de luz sobre a folha */}
         <div
-          className="pointer-events-none absolute inset-0 z-20"
+          data-cover-radius="true"
+          className="pointer-events-none absolute inset-0 z-20 overflow-hidden"
           style={{
             borderRadius: outerRadius,
             background:
-              'linear-gradient(108deg, rgba(255,255,255,0.2) 0%, transparent 28%, transparent 74%, rgba(0,0,0,0.14) 100%)',
-            opacity: 'calc(0.45 + var(--nb-open, 0) * 0.5)',
+              variant === 'folha'
+                ? 'linear-gradient(112deg, rgba(255,255,255,0.28) 0%, transparent 32%, transparent 72%, rgba(0,0,0,0.12) 100%)'
+                : 'linear-gradient(108deg, rgba(255,255,255,0.2) 0%, transparent 28%, transparent 74%, rgba(0,0,0,0.14) 100%)',
+            opacity: variant === 'folha' ? 'calc(0.35 + var(--nb-open, 0) * 0.65)' : 'calc(0.45 + var(--nb-open, 0) * 0.5)',
           }}
           aria-hidden="true"
-        />
+        >
+          {variant === 'folha' && (
+            <div
+              className="absolute -inset-y-4 w-2/5"
+              style={{
+                background:
+                  'linear-gradient(90deg, transparent 0%, rgba(255,255,255,0.34) 48%, transparent 100%)',
+                transform:
+                  'translateX(calc(-120% + var(--nb-open, 0) * 340%)) skewX(-18deg)',
+                opacity: 'calc(var(--nb-open, 0) * 0.9)',
+                willChange: 'transform, opacity',
+              }}
+            />
+          )}
+        </div>
       </div>
 
       {/* Cabeçalho fixo do bloco de notas (faixa encorpada que permanece presa ao levantar a folha) */}
       {variant === 'destacavel' && (
         <div
           aria-hidden="true"
+          data-cover-radius="true"
           className="pointer-events-none absolute inset-x-0 top-0 z-30 flex items-center justify-around overflow-hidden border-b"
           style={{
             height: `${padHeaderHeight}px`,
@@ -1065,6 +1116,7 @@ export const NotebookCover: React.FC<NotebookCoverProps> = ({
           {[0, 1].map((i) => (
             <span
               key={i}
+              data-preserve-circle="true"
               className="relative rounded-full"
               style={{
                 width: isLg ? '6px' : '3.5px',
